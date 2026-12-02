@@ -1,15 +1,16 @@
 {
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
-  "description": "Copilot-style chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.3.0",
+  "description": "Agentic chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
+  "version": "0.5.0",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
     "url": "https://github.com/AlfieeLawrence/auggie-local-chat.git"
   },
   "engines": {
-    "vscode": "^1.90.0"
+    "vscode": "^1.100.0",
+    "node": ">=22"
   },
   "categories": [
     "AI",
@@ -197,8 +198,8 @@
       "properties": {
         "auggieChat.defaultModel": {
           "type": "string",
-          "default": "sonnet4.5",
-          "description": "Default fixed model ID. Refreshed from your Augment account on each launch; use “Auggie Chat: Choose Default Model” to pick from allowed models."
+          "default": "auto",
+          "description": "Default model for Auggie Chat. Use auto, auto:efficient, or auto:max for client-side Auto routing, or a fixed account model ID. Prefer “Auggie Chat: Choose Default Model” or the in-chat model picker."
         },
         "auggieChat.defaultModelConfigured": {
           "type": "boolean",
@@ -225,7 +226,7 @@
             "debug",
             "autopilot"
           ],
-          "description": "Chat behavior: Interactive is Cursor/Copilot-style conversational agent; Ask/Plan are read-only; Debug investigates first; Autopilot runs more autonomously."
+          "description": "Chat behavior: Interactive is an agentic turn-by-turn chat agent; Ask/Plan are read-only; Debug investigates first; Autopilot runs more autonomously."
         },
         "auggieChat.sharedBrowser": {
           "type": "boolean",
@@ -316,6 +317,46 @@
           "type": "string",
           "default": "",
           "description": "Optional Augment API URL override (tenant). Leave empty to use auggie login session."
+        },
+        "auggieChat.auto.enabledModels": {
+          "type": "object",
+          "default": {},
+          "description": "Map of modelId -> boolean. Missing keys default to true (eligible for Auto). Set false to exclude a model from Auto routing."
+        },
+        "auggieChat.auto.roleOverrides": {
+          "type": "object",
+          "default": {},
+          "description": "Optional pinned modelId per role: triage | coding | planning | research | heavy."
+        },
+        "auggieChat.auto.escalationPolicy": {
+          "type": "string",
+          "enum": [
+            "notify",
+            "confirm",
+            "off"
+          ],
+          "default": "notify",
+          "description": "notify = auto-escalate with chat banner; confirm = prompt user in chat before upgrading; off = never auto-escalate."
+        },
+        "auggieChat.auto.bumpEffortFirst": {
+          "type": "boolean",
+          "default": true,
+          "description": "Bump reasoning effort on the current model before switching model families (preserves prompt cache)."
+        },
+        "auggieChat.auto.subtaskPolicy": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "inherit",
+            "triage"
+          ],
+          "default": "auto",
+          "description": "How background subtasks pick models when parent is in Auto."
+        },
+        "auggieChat.auto.memoryEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Maintain events.csv audit ledger and state.md rationale handoff for cheap Q&A."
         }
       }
     }
@@ -324,23 +365,28 @@
     "build": "node esbuild.js",
     "watch": "node esbuild.js --watch",
     "check": "node -e \"console.log('Use npm run build (esbuild) for compile verification.')\"",
+    "test:auto-router": "node scripts/run-auto-tests.js",
     "vscode:prepublish": "node esbuild.js --production",
     "package": "npx --yes @vscode/vsce package --no-dependencies"
   },
   "dependencies": {
     "@augmentcode/auggie-sdk": "^0.2.0",
-    "ai": "^5.0.0",
+    "ai": "^5.0.295",
     "dompurify": "^3.2.0",
     "highlight.js": "^11.11.0",
     "marked": "^15.0.0",
-    "zod": "^3.24.0"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/dompurify": "^3.2.0",
     "@types/marked": "^6.0.0",
-    "@types/node": "^22.0.0",
-    "@types/vscode": "^1.90.0",
+    "@types/node": "^24.0.0",
+    "@types/vscode": "^1.100.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.0"
+  },
+  "overrides": {
+    "undici": ">=6.29.1",
+    "zod": "^4.6.7"
   }
 }

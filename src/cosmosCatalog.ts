@@ -292,13 +292,67 @@ export async function attachAgentToProject(options: {
   return result.code === 0;
 }
 
+function isTruthyFlag(value: unknown): boolean {
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (typeof value === 'number') {
+    return value !== 0;
+  }
+  if (typeof value === 'string') {
+    return /^(1|true|yes|archived|pinned)$/i.test(value.trim());
+  }
+  return false;
+}
+
+function extractSessionIds(text: string): string[] {
+  const matches = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi) ?? [];
+  return [...new Set(matches.map((id) => id.toLowerCase()))];
+}
+
+function isCosmosAgentId(agentId: string): boolean {
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(agentId.trim());
+}
+
+async function runCosmosSessionCommand(options: {
+  auggiePath: string;
+  args: string[];
+  okDetail: string;
+  failDetail: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const result = await runAuggie(options.args, {
+    auggiePath: options.auggiePath,
+    timeoutMs: 60000,
+  });
+  const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 500);
+  if (result.code === 0) {
+    return { ok: true, detail: detail || options.okDetail };
+  }
+  return { ok: false, detail: detail || options.failDetail };
+}
+
+export async function listPinnedCosmosSessionIds(auggiePath: string): Promise<string[]> {
+  const result = await runAuggie(['cloud', 'session', 'list-pinned'], {
+    auggiePath,
+    timeoutMs: 30000,
+  });
+  if (/no pinned/i.test(`${result.stdout}\n${result.stderr}`)) {
+    return [];
+  }
+  return extractSessionIds(`${result.stdout}\n${result.stderr}`);
+}
+
 export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[]> {
   // The CLI supports up to 500 sessions. A 20-item cap made Cosmos history
   // look like a local-only list for accounts with longer histories.
-  const result = await runAuggie(
-    ['cloud', 'session', 'list', '--json', '--limit', '500', '--include-archived'],
-    { auggiePath, timeoutMs: 60000 },
-  );
+  const [result, pinnedIds] = await Promise.all([
+    runAuggie(
+      ['cloud', 'session', 'list', '--json', '--limit', '500', '--include-archived'],
+      { auggiePath, timeoutMs: 60000 },
+    ),
+    listPinnedCosmosSessionIds(auggiePath).catch(() => [] as string[]),
+  ]);
+  const pinned = new Set(pinnedIds.map((id) => id.toLowerCase()));
   const parsed = parseJson(result.stdout);
   const rows = Array.isArray(parsed)
     ? parsed
@@ -354,15 +408,139 @@ export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[
         metadata?.workspacePath,
         metadata?.cwd,
       ].find((value) => typeof value === 'string' && value.trim());
+      const status = String(row.status ?? row.state ?? '').toLowerCase();
+      const archived =
+        isTruthyFlag(row.archived) ||
+        isTruthyFlag(row.isArchived) ||
+        isTruthyFlag(row.is_archived) ||
+        Boolean(row.archivedAt || row.archived_at) ||
+        status === 'archived';
+      const listedPinned =
+        isTruthyFlag(row.pinned) ||
+        isTruthyFlag(row.isPinned) ||
+        isTruthyFlag(row.is_pinned) ||
+        pinned.has(id.toLowerCase());
       return {
         id,
         name: String(row.agentName ?? row.name ?? id),
         updatedAt: String(row.updatedAt ?? row.lastUpdatedAt ?? row.createdAt ?? ''),
         projectId: String(row.projectId ?? row.project_id ?? project?.id ?? '').trim(),
         location: typeof location === 'string' ? location.trim() : '',
+        archived: archived || undefined,
+        pinned: listedPinned || undefined,
       };
     })
-    .filter((item): item is CosmosAgent => item !== null);
+    .filter((item): item is CosmosAgent => item !== null)
+    .sort((left, right) => {
+      if (Boolean(left.pinned) !== Boolean(right.pinned)) {
+        return left.pinned ? -1 : 1;
+      }
+      if (Boolean(left.archived) !== Boolean(right.archived)) {
+        return left.archived ? 1 : -1;
+      }
+      return String(right.updatedAt).localeCompare(String(left.updatedAt));
+    });
+}
+
+export async function deleteCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'delete', '--force', agentId],
+    okDetail: `Deleted Cosmos chat ${agentId}.`,
+    failDetail: `Could not delete Cosmos chat ${agentId}.`,
+  });
+}
+
+export async function renameCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+  name: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  const name = options.name.replace(/\s+/g, ' ').trim().slice(0, 120);
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  if (!name) {
+    return { ok: false, detail: 'Enter a non-empty Cosmos chat name.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'rename', agentId, name],
+    okDetail: `Renamed Cosmos chat to “${name}”.`,
+    failDetail: `Could not rename Cosmos chat ${agentId}.`,
+  });
+}
+
+export async function archiveCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'archive', agentId],
+    okDetail: `Archived Cosmos chat ${agentId}.`,
+    failDetail: `Could not archive Cosmos chat ${agentId}.`,
+  });
+}
+
+export async function unarchiveCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'unarchive', agentId],
+    okDetail: `Unarchived Cosmos chat ${agentId}.`,
+    failDetail: `Could not unarchive Cosmos chat ${agentId}.`,
+  });
+}
+
+export async function pinCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'pin', agentId],
+    okDetail: `Pinned Cosmos chat ${agentId}.`,
+    failDetail: `Could not pin Cosmos chat ${agentId}.`,
+  });
+}
+
+export async function unpinCosmosSession(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ ok: boolean; detail: string }> {
+  const agentId = options.agentId.trim();
+  if (!isCosmosAgentId(agentId)) {
+    return { ok: false, detail: 'Invalid Cosmos chat id.' };
+  }
+  return runCosmosSessionCommand({
+    auggiePath: options.auggiePath,
+    args: ['cloud', 'session', 'unpin', agentId],
+    okDetail: `Unpinned Cosmos chat ${agentId}.`,
+    failDetail: `Could not unpin Cosmos chat ${agentId}.`,
+  });
 }
 
 export async function createCosmosSession(options: {

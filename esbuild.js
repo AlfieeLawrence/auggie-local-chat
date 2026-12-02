@@ -15,9 +15,11 @@ const extensionBuild = {
   external: ['vscode'],
   format: 'cjs',
   platform: 'node',
-  target: 'node20',
+  // Match current Node LTS floor used by recent VS Code / Cursor Electron hosts.
+  target: 'node22',
   sourcemap: production ? false : true,
   sourcesContent: false,
+  minify: production,
   logLevel: 'info',
   mainFields: ['module', 'main'],
   conditions: ['import', 'require', 'default'],
@@ -33,6 +35,7 @@ const webviewBuild = {
   target: 'es2022',
   sourcemap: production ? false : true,
   sourcesContent: false,
+  minify: production,
   logLevel: 'info',
 };
 

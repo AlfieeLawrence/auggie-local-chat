@@ -27,6 +27,27 @@ function sessionId(): string {
   return `${date}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
+/**
+ * Resolve a session directory under storageRoot/sessions only.
+ * Rejects path separators, `.` / `..`, and any id that escapes the sessions root.
+ */
+export function resolveSessionDirectory(storageRoot: string, id: string): string | null {
+  const trimmed = id.trim();
+  if (!trimmed || /[\0\\/]/.test(trimmed) || trimmed === '.' || trimmed === '..') {
+    return null;
+  }
+  if (path.basename(trimmed) !== trimmed) {
+    return null;
+  }
+  const sessionsRoot = path.resolve(storageRoot, 'sessions');
+  const resolved = path.resolve(sessionsRoot, trimmed);
+  const prefix = sessionsRoot.endsWith(path.sep) ? sessionsRoot : `${sessionsRoot}${path.sep}`;
+  if (!resolved.startsWith(prefix)) {
+    return null;
+  }
+  return resolved;
+}
+
 function readMeta(directory: string): SavedSession | null {
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'), 'utf8')) as SavedSession;
@@ -40,6 +61,9 @@ function readMeta(directory: string): SavedSession | null {
       updatedAt: parsed.updatedAt ?? '',
       workspace: parsed.workspace ?? '',
       storagePath: directory,
+      titleLocked: Boolean(parsed.titleLocked),
+      lastModelLabel: parsed.lastModelLabel,
+      lastEffort: parsed.lastEffort,
     };
   } catch {
     return null;
@@ -75,21 +99,34 @@ export class SessionJournal {
     checkpointed: false,
   };
   private writeQueue: Promise<void> = Promise.resolve();
+  private titleLocked = false;
+  private customTitle = 'New chat';
+  private lastModelLabel?: string;
+  private lastEffort?: string;
 
   constructor(
     storageRoot: string,
     private readonly workspaceRoot: string | null,
     existingId?: string,
   ) {
-    this.directory = path.join(storageRoot, 'sessions', existingId ?? sessionId());
+    const id = existingId ?? sessionId();
+    const directory = resolveSessionDirectory(storageRoot, id);
+    if (!directory) {
+      throw new Error(`Invalid session id: ${id}`);
+    }
+    this.directory = directory;
     if (existingId && fs.existsSync(this.directory)) {
-      this.id = existingId;
+      this.id = path.basename(this.directory);
       const meta = readMeta(this.directory);
       this.startedAt = meta?.startedAt ?? new Date().toISOString();
+      this.customTitle = meta?.title ?? 'New chat';
+      this.titleLocked = Boolean(meta?.titleLocked);
+      this.lastModelLabel = meta?.lastModelLabel;
+      this.lastEffort = meta?.lastEffort;
       this.loadTranscript();
       return;
     }
-    this.id = existingId ?? path.basename(this.directory);
+    this.id = path.basename(this.directory);
     this.startedAt = new Date().toISOString();
     fs.mkdirSync(this.directory, { recursive: true });
     fs.writeFileSync(
@@ -98,6 +135,27 @@ export class SessionJournal {
       'utf8',
     );
     this.queueEvent('session_start', 'Session started', workspaceRoot ?? 'No workspace');
+    this.persistMeta();
+  }
+
+  rename(title: string): string | false {
+    const next = title.replace(/\s+/g, ' ').trim().slice(0, 80);
+    if (!next) {
+      return false;
+    }
+    this.customTitle = next;
+    this.titleLocked = true;
+    this.persistMeta();
+    return next;
+  }
+
+  async flush(): Promise<void> {
+    await this.writeQueue;
+  }
+
+  recordLastRoute(modelLabel: string, effort?: string): void {
+    this.lastModelLabel = modelLabel.trim() || this.lastModelLabel;
+    this.lastEffort = effort?.trim() || this.lastEffort;
     this.persistMeta();
   }
 
@@ -134,6 +192,53 @@ export class SessionJournal {
       });
     }
     return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  static duplicate(
+    storageRoot: string,
+    sourceId: string,
+    workspaceRoot: string | null,
+  ): SavedSession | null {
+    const sourceDir = resolveSessionDirectory(storageRoot, sourceId);
+    if (!sourceDir || !fs.existsSync(sourceDir) || !fs.statSync(sourceDir).isDirectory()) {
+      return null;
+    }
+    const newId = sessionId();
+    const destDir = resolveSessionDirectory(storageRoot, newId);
+    if (!destDir) {
+      return null;
+    }
+    try {
+      fs.cpSync(sourceDir, destDir, { recursive: true });
+    } catch {
+      return null;
+    }
+    const meta = readMeta(destDir);
+    const now = new Date().toISOString();
+    const baseTitle = (meta?.title || 'chat').replace(/\s+/g, ' ').trim() || 'chat';
+    const title = `Copy of ${baseTitle}`.slice(0, 80);
+    const next: SavedSession = {
+      id: newId,
+      title,
+      startedAt: now,
+      updatedAt: now,
+      workspace: meta?.workspace || workspaceRoot || '',
+      storagePath: destDir,
+      titleLocked: true,
+      lastModelLabel: meta?.lastModelLabel,
+      lastEffort: meta?.lastEffort,
+    };
+    try {
+      fs.writeFileSync(path.join(destDir, 'meta.json'), JSON.stringify(next, null, 2), 'utf8');
+    } catch {
+      try {
+        fs.rmSync(destDir, { recursive: true, force: true });
+      } catch {
+        // Best effort rollback if meta cannot be written.
+      }
+      return null;
+    }
+    return next;
   }
 
   info(): ChatSessionInfo {
@@ -259,9 +364,13 @@ export class SessionJournal {
 
   private persistMeta(): void {
     const firstUser = this.messages.find((message) => message.role === 'user' && message.text.trim());
-    const title = firstUser
+    const derived = firstUser
       ? firstUser.text.replace(/\s+/g, ' ').trim().slice(0, 80)
-      : 'New chat';
+      : this.customTitle || 'New chat';
+    const title = this.titleLocked ? this.customTitle : derived;
+    if (!this.titleLocked) {
+      this.customTitle = title;
+    }
     const meta: SavedSession = {
       id: this.id,
       title,
@@ -269,6 +378,9 @@ export class SessionJournal {
       updatedAt: new Date().toISOString(),
       workspace: this.workspaceRoot ?? '',
       storagePath: this.directory,
+      titleLocked: this.titleLocked || undefined,
+      lastModelLabel: this.lastModelLabel,
+      lastEffort: this.lastEffort,
     };
     try {
       fs.writeFileSync(path.join(this.directory, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');

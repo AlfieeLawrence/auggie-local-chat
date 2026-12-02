@@ -6,12 +6,38 @@ export type SetupPhase = 'checking' | 'ok' | 'cli_missing' | 'not_signed_in';
 export type AppMode = 'interactive' | 'ask' | 'plan' | 'debug' | 'autopilot';
 
 /**
- * Permission profile (Cursor-style):
+ * Permission profile:
  * - manual: ask before tools unless explicitly allowed
  * - assisted: ask for risky ops (shell/write/network), auto for reads
  * - allow_all: run tools without asking
  */
 export type PermissionProfile = 'manual' | 'assisted' | 'allow_all';
+
+/** Client-side Auto picker selection (not a real ACP model id). */
+export type AutoMode = 'auto:efficient' | 'auto' | 'auto:max';
+
+export type ModelRole = 'triage' | 'coding' | 'planning' | 'research' | 'heavy';
+
+export type AutoEscalationPolicy = 'notify' | 'confirm' | 'off';
+export type AutoSubtaskPolicy = 'auto' | 'inherit' | 'triage';
+
+export interface AutoSettings {
+  enabledModels: Record<string, boolean>;
+  roleOverrides: Partial<Record<ModelRole, string>>;
+  escalationPolicy: AutoEscalationPolicy;
+  bumpEffortFirst: boolean;
+  subtaskPolicy: AutoSubtaskPolicy;
+  memoryEnabled: boolean;
+}
+
+export const DEFAULT_AUTO_SETTINGS: AutoSettings = {
+  enabledModels: {},
+  roleOverrides: {},
+  escalationPolicy: 'notify',
+  bumpEffortFirst: true,
+  subtaskPolicy: 'auto',
+  memoryEnabled: true,
+};
 
 export interface ContextAttachment {
   type: 'file' | 'folder' | 'selection' | 'pinned';
@@ -54,6 +80,18 @@ export interface TurnModelRoute {
   modelLabel: string;
   provider: string;
   routeReason?: string;
+  effort?: ThinkingEffort;
+  autoMode?: AutoMode;
+  role?: ModelRole;
+  /** True when Auto cannot route (all eligible models disabled / Prism-only). */
+  blocked?: boolean;
+  /** Set by escalation helper when policy is confirm/notify. */
+  requiresConfirmation?: boolean;
+  escalatedFrom?: {
+    modelId: string;
+    modelLabel: string;
+    effort?: ThinkingEffort;
+  };
 }
 
 export interface BackgroundSubtaskSummary {
@@ -97,6 +135,10 @@ export interface SavedSession {
   updatedAt: string;
   workspace: string;
   storagePath: string;
+  /** When true, title was set by the user and must not be overwritten. */
+  titleLocked?: boolean;
+  lastModelLabel?: string;
+  lastEffort?: string;
 }
 
 export interface AgentFileChange {
@@ -146,6 +188,8 @@ export interface CosmosAgent {
   updatedAt: string;
   projectId?: string;
   location?: string;
+  archived?: boolean;
+  pinned?: boolean;
 }
 
 export interface CosmosProject {
@@ -248,12 +292,33 @@ export type WebviewToExtensionMessage =
   | { type: 'openSharedBrowser'; url?: string }
   | { type: 'commentOnScreen' }
   | { type: 'deleteSession'; sessionId: string }
+  | { type: 'deleteSessions'; sessionIds: string[] }
+  | { type: 'duplicateSession'; sessionId: string }
+  | { type: 'renameSession'; sessionId: string; title: string }
+  | { type: 'copySessionTranscript'; sessionId: string }
+  | { type: 'exportSessionTranscript'; sessionId: string }
+  | { type: 'deleteCosmosSession'; agentId: string }
+  | { type: 'deleteCosmosSessions'; agentIds: string[] }
+  | { type: 'renameCosmosSession'; agentId: string; name: string }
+  | { type: 'archiveCosmosSession'; agentId: string }
+  | { type: 'unarchiveCosmosSession'; agentId: string }
+  | { type: 'pinCosmosSession'; agentId: string }
+  | { type: 'unpinCosmosSession'; agentId: string }
   | { type: 'openBackgroundSubtask'; taskId: string }
   | { type: 'cancelBackgroundSubtask'; taskId: string }
   | { type: 'pushChatToCosmos'; sessionId?: string }
   | { type: 'openCosmosSession'; agentId: string }
   | { type: 'openSession'; sessionId: string }
-  | { type: 'bringChatToLocal'; agentId?: string };
+  | { type: 'bringChatToLocal'; agentId?: string }
+  | { type: 'retryWithHeavierModel'; turnId: string }
+  | {
+      type: 'escalationResponse';
+      requestId: string;
+      action: 'approve' | 'cancel' | 'pick';
+      modelId?: string;
+    }
+  | { type: 'setAutoSettings'; settings: Partial<AutoSettings> }
+  | { type: 'resetAutoSettings' };
 
 /** Messages sent FROM Extension Host TO Webview */
 export type ExtensionToWebviewMessage =
@@ -285,6 +350,7 @@ export type ExtensionToWebviewMessage =
       sessions: SavedSession[];
       agentChanges: AgentChangeReview[];
       backgroundTasks: BackgroundSubtaskSummary[];
+      autoSettings: AutoSettings;
     }
   | { type: 'activeFileChanged'; activeFile: ActiveFileInfo | null }
   | { type: 'workspacesUpdated'; workspaceRoot: string | null; extraWorkspaces: string[] }
@@ -345,4 +411,32 @@ export type ExtensionToWebviewMessage =
       fileId: string;
       status: AgentFileChange['status'];
     }
+  | {
+      type: 'autoEscalationHold';
+      turnId: string;
+      waitingForConfirm?: boolean;
+    }
+  | {
+      type: 'autoEscalationBanner';
+      turnId: string;
+      kind: 'effort_up' | 'model_up';
+      fromModel: string;
+      toModel: string;
+      fromEffort?: ThinkingEffort;
+      toEffort?: ThinkingEffort;
+      reason: string;
+    }
+  | {
+      type: 'autoEscalationConfirm';
+      requestId: string;
+      turnId: string;
+      fromModel: string;
+      toModel: string;
+      fromEffort?: ThinkingEffort;
+      toEffort?: ThinkingEffort;
+      reason: string;
+      models: ModelOption[];
+    }
+  | { type: 'autoEscalationReleased'; turnId?: string }
+  | { type: 'autoSettingsUpdated'; settings: AutoSettings }
   | { type: 'error'; message: string };

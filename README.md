@@ -1,19 +1,19 @@
 # Auggie Local Chat
 
-Copilot-style VS Code sidebar chat powered by Augment Code’s local `auggie` CLI (`@augmentcode/auggie-sdk`).
+Agentic VS Code sidebar chat powered by Augment Code’s local `auggie` CLI (`@augmentcode/auggie-sdk`).
 
 The chat sits in the secondary sidebar. Settings sit on the activity bar. Local mode uses the open folder. Cosmos mode can run without one, and a file is uploaded to the Cosmos workspace only when you pin it, drop it, or ask Auggie to share that file.
 
 ## Install on this machine or another
 
 1. Build the install file: `npm install`, then `npm run package`.
-2. Download `auggie-local-chat-0.3.0.vsix` from the GitHub release, or build it with `npm run package`.
+2. Download `auggie-local-chat-0.5.0.vsix` from the GitHub release, or build it with `npm run package`.
 3. In VS Code or VS Code Insiders, open the Extensions view, choose **Install from VSIX...**, and pick that file.
 
 From a terminal:
 
 ```bash
-code --install-extension auggie-local-chat-0.3.0.vsix --force
+code --install-extension auggie-local-chat-0.5.0.vsix --force
 ```
 
 On Insiders, use `code-insiders` instead of `code`. Reload the window after it installs. The other machine needs Node.js and a signed-in `auggie` CLI. The extension prompts for both on first launch. The shared browser tab needs Google Chrome or Microsoft Edge.
@@ -21,7 +21,8 @@ On Insiders, use `code-insiders` instead of `code`. Reload the window after it i
 ## Features
 
 - Streaming chat with thinking, tool calls, and Markdown
-- Account-available model picker with per-reply model and provider labels
+- Account-available model picker with **Auto Efficient** / **Auto Regular** / **Auto Max** routing and per-reply model labels
+- Auto Routing settings: model eligibility, role pins, escalation policy, subtask policy, dual-file memory
 - Per-file edit review with side-by-side diffs, Keep, Undo, and turn restore
 - `@` context menu for files, folders, Git diffs, terminal output, and saved chats
 - `/explain`, `/fix`, `/test`, and `/doc` commands, plus pasted screenshots
@@ -40,7 +41,7 @@ On Insiders, use `code-insiders` instead of `code`. Reload the window after it i
 
 ## Prerequisites
 
-Node.js ≥ 20, VS Code ≥ 1.90.
+Node.js ≥ 22, VS Code / Cursor ≥ 1.100.
 
 On first open the sidebar will:
 1. Offer to **install** `@augmentcode/auggie` if missing
@@ -61,7 +62,7 @@ Press **F5** (`Run Auggie Local Chat Extension`) to launch the Extension Develop
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `auggieChat.defaultModel` | `sonnet4.5` | Default model selected from your account's available models |
+| `auggieChat.defaultModel` | `auto` | Default model: `auto` / `auto:efficient` / `auto:max`, or a fixed account model ID |
 | `auggieChat.thinkingEffort` | `medium` | Default thinking effort for that model |
 | `auggieChat.appMode` | `interactive` | Ask, plan, debug, autopilot, or interactive |
 | `auggieChat.permissionProfile` | `assisted` | `manual`, `assisted`, or `allow_all` |

@@ -157,7 +157,8 @@ export async function ensureDefaultModel(
   const current = saved;
 
   const ids = new Set(catalog.models.map((m) => m.id));
-  const currentStillValid = current ? ids.has(current) : false;
+  const isAutoSelection = current === 'auto:efficient' || current === 'auto' || current === 'auto:max';
+  const currentStillValid = current ? isAutoSelection || ids.has(current) : false;
 
   if (configured && currentStillValid && !/prism/i.test(current)) {
     return current;
@@ -175,6 +176,21 @@ export async function ensureDefaultModel(
   }
 
   const picks = [
+    {
+      label: 'Auto Efficient',
+      description: 'Prefer lower-cost models and escalate only when needed',
+      id: 'auto:efficient',
+    },
+    {
+      label: 'Auto (Regular)',
+      description: 'Balance model capability, quality, and cost across your account catalog',
+      id: 'auto',
+    },
+    {
+      label: 'Auto Max',
+      description: 'Quality-first client-side routing across your account catalog',
+      id: 'auto:max',
+    },
     ...catalog.models
       .filter((model) => !/prism/i.test(`${model.id} ${model.label}`))
       .map((model) => ({
@@ -211,6 +227,9 @@ export function validateSavedDefault(catalog: ModelCatalog): string | undefined 
   const current = saved;
   if (!current) {
     return undefined;
+  }
+  if (current === 'auto:efficient' || current === 'auto' || current === 'auto:max') {
+    return current;
   }
   if (catalog.models.some((m) => m.id === current)) {
     return current;

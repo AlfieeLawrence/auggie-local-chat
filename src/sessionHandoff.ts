@@ -6,6 +6,8 @@ export interface SessionHandoff {
   toWorkspace: string;
   sessionDir: string;
   note: string;
+  /** Optional Auto state.md rationale carried across folder / Cosmos moves. */
+  autoState?: string;
   createdAt: string;
 }
 
@@ -15,7 +17,14 @@ export function handoffPath(storageRoot: string): string {
 
 export function writeSessionHandoff(storageRoot: string, handoff: SessionHandoff): void {
   fs.mkdirSync(storageRoot, { recursive: true });
-  fs.writeFileSync(handoffPath(storageRoot), JSON.stringify(handoff, null, 2), 'utf8');
+  const note = handoff.autoState?.trim()
+    ? `${handoff.note}\n\n[Auto state.md]\n${handoff.autoState.trim()}`.trim()
+    : handoff.note;
+  fs.writeFileSync(
+    handoffPath(storageRoot),
+    JSON.stringify({ ...handoff, note }, null, 2),
+    'utf8',
+  );
 }
 
 export function takeSessionHandoff(storageRoot: string, currentWorkspace: string): SessionHandoff | null {

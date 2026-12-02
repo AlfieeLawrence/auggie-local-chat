@@ -2280,6 +2280,8 @@ body.vscode-high-contrast .setup-logo {
 
 .session-menu.open {
   display: flex;
+  flex-direction: column;
+  gap: 2px;
 }
 
 .session-menu-item {
@@ -2295,6 +2297,20 @@ body.vscode-high-contrast .setup-logo {
 
 .session-menu-item:hover {
   background: var(--auggie-soft);
+}
+
+.session-menu-item.danger {
+  color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.session-menu-item.danger:hover {
+  background: color-mix(in srgb, var(--vscode-errorForeground, #f14c4c) 16%, transparent);
+}
+
+.session-menu-separator {
+  height: 1px;
+  margin: 4px 2px;
+  background: var(--auggie-border);
 }
 
 .cosmos-bar.open {
@@ -2649,13 +2665,26 @@ body.status .status-dock.open {
   z-index: 32;
   width: min(280px, calc(100% - 20px));
   max-height: min(340px, 55vh);
-  overflow: auto;
+  overflow: hidden;
   padding: 12px;
   border: 1px solid var(--auggie-border-strong);
   border-radius: 12px;
   background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
   color: var(--vscode-editorWidget-foreground, var(--vscode-editor-foreground));
   box-shadow: 0 16px 40px color-mix(in srgb, #000 35%, transparent);
+}
+
+.history-popover .history-select-bar,
+.history-popover .history-search,
+.history-popover > .usage-kicker,
+.history-popover > .usage-note {
+  flex: 0 0 auto;
+}
+
+.history-list {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 
 .usage-popover {
@@ -2782,9 +2811,71 @@ body.status .status-dock.open {
 
 .usage-figure span,
 .usage-note,
-.history-item small {
+.history-item small,
+.history-item-meta {
   color: var(--vscode-descriptionForeground);
   font-size: 12px;
+}
+
+.history-search {
+  width: 100%;
+  box-sizing: border-box;
+  margin: 0 0 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--auggie-border);
+  border-radius: 8px;
+  background: var(--vscode-input-background, transparent);
+  color: var(--vscode-input-foreground, inherit);
+  font: inherit;
+}
+
+.history-search:focus {
+  outline: 1px solid var(--vscode-focusBorder, var(--auggie-accent, #3794ff));
+  outline-offset: -1px;
+}
+
+.history-route-badge {
+  color: var(--vscode-descriptionForeground);
+}
+
+.history-select-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+
+.history-select-bar .text-button.selected {
+  font-weight: 600;
+}
+
+.history-select-bar .text-button.danger {
+  color: var(--vscode-errorForeground, #f14c4c);
+}
+
+.history-select-bar .text-button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.history-check {
+  margin: 0;
+  flex: 0 0 auto;
+  align-self: center;
+}
+
+.history-item.checked {
+  background: color-mix(in srgb, var(--auggie-soft) 80%, var(--vscode-focusBorder, #3794ff) 20%);
+}
+
+.history-item.archived {
+  opacity: 0.72;
+}
+
+.history-item.pinned-session strong::before {
+  content: '⌖ ';
+  opacity: 0.8;
 }
 
 .usage-row {
@@ -3112,4 +3203,77 @@ a.file-ref:focus-visible {
   opacity: 0.7;
 }
 
+.auto-banner {
+  margin: 8px 12px;
+  padding: 6px 10px;
+  border-radius: 6px;
+  font-size: 11px;
+  line-height: 1.4;
+  border: 1px solid var(--vscode-widget-border, rgba(127, 127, 127, 0.35));
+  background: color-mix(in srgb, var(--vscode-editor-background) 88%, var(--vscode-focusBorder) 12%);
+  color: var(--vscode-foreground);
+}
+
+.auto-banner.effort {
+  border-color: color-mix(in srgb, var(--vscode-charts-yellow, #cca700) 55%, transparent);
+}
+
+.auto-banner.model {
+  border-color: color-mix(in srgb, var(--vscode-charts-blue, #3794ff) 55%, transparent);
+}
+
+.auto-confirm-card {
+  margin: 8px 12px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--vscode-widget-border, rgba(127, 127, 127, 0.35));
+  background: var(--vscode-editorWidget-background, var(--vscode-editor-background));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.auto-confirm-copy {
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.auto-confirm-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.auto-retry-row {
+  margin-top: 4px;
+}
+
+.auto-eligibility {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow: auto;
+  margin: 6px 0 10px;
+}
+
+.control-note {
+  margin: 0 0 8px;
+  font-size: 11px;
+  color: var(--vscode-descriptionForeground);
+  line-height: 1.4;
+}
+
+.control-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 6px 0;
+  font-size: 12px;
+}
+
+.control-field .settings-select {
+  width: 100%;
+}
 

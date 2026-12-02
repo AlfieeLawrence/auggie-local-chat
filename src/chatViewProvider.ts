@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import * as crypto from 'crypto';
@@ -18,9 +19,11 @@ import { openSharedBrowser, setBrowserHighlightHandler } from './sharedBrowser';
 import {
   attachAgentToProject,
   connectCosmosIntegration,
+  archiveCosmosSession as archiveCosmosSessionCli,
   createCosmosEnvironment,
   createCosmosProject,
   createCosmosSession,
+  deleteCosmosSession,
   getDefaultCosmosEnvironment,
   isPersonalVisibility,
   listCosmosAgents,
@@ -28,7 +31,11 @@ import {
   listCosmosExperts,
   listCosmosIntegrations,
   listCosmosProjects,
+  pinCosmosSession as pinCosmosSessionCli,
+  renameCosmosSession as renameCosmosSessionCli,
   syncCosmosSession,
+  unarchiveCosmosSession as unarchiveCosmosSessionCli,
+  unpinCosmosSession as unpinCosmosSessionCli,
   uploadCosmosFile,
 } from './cosmosCatalog';
 import { getCosmosConnectorsUrl, getCosmosHomeUrl, listConfiguredMcpServers } from './mcpStatus';
@@ -38,12 +45,23 @@ import {
   validateSavedDefault,
   type AvailableModel,
 } from './models';
+import { AutoMemory } from './autoMemory';
+import {
+  getNextEscalationStep,
+  isAutoSelection,
+  parseAutoMode,
+  routeForSubtask as routeSubtask,
+  routeForTurn as routeTurn,
+  shouldAutoEscalate,
+  type PriorRouteMemory,
+} from './autoRouter';
 import { routeForFixedModel } from './modelProfiles';
 import { takeSessionHandoff, writeSessionHandoff } from './sessionHandoff';
 import type {
   AppMode,
   AgentChangeReview,
   AgentFileChange,
+  AutoSettings,
   BackgroundSubtaskSummary,
   AuthStateView,
   ContextAttachment,
@@ -62,6 +80,7 @@ import type {
   TurnModelRoute,
   WebviewToExtensionMessage,
 } from './types';
+import { DEFAULT_AUTO_SETTINGS } from './types';
 import { collectCreditSummary, summarizeLedger } from './usageLedger';
 
 interface StoredAgentFileChange extends AgentFileChange {
@@ -104,10 +123,34 @@ interface BackgroundSubtaskRecord {
   panel?: vscode.WebviewPanel;
 }
 
+function readAutoSettings(): AutoSettings {
+  const cfg = vscode.workspace.getConfiguration('auggieChat');
+  const enabledModels = cfg.get<Record<string, boolean>>('auto.enabledModels', {}) ?? {};
+  const roleOverrides = cfg.get<AutoSettings['roleOverrides']>('auto.roleOverrides', {}) ?? {};
+  const escalationPolicy = cfg.get<AutoSettings['escalationPolicy']>('auto.escalationPolicy', 'notify');
+  const bumpEffortFirst = cfg.get<boolean>('auto.bumpEffortFirst', true);
+  const subtaskPolicy = cfg.get<AutoSettings['subtaskPolicy']>('auto.subtaskPolicy', 'auto');
+  const memoryEnabled = cfg.get<boolean>('auto.memoryEnabled', true);
+  return {
+    enabledModels: enabledModels && typeof enabledModels === 'object' ? enabledModels : {},
+    roleOverrides: roleOverrides && typeof roleOverrides === 'object' ? roleOverrides : {},
+    escalationPolicy:
+      escalationPolicy === 'confirm' || escalationPolicy === 'off' || escalationPolicy === 'notify'
+        ? escalationPolicy
+        : 'notify',
+    bumpEffortFirst: Boolean(bumpEffortFirst),
+    subtaskPolicy:
+      subtaskPolicy === 'inherit' || subtaskPolicy === 'triage' || subtaskPolicy === 'auto'
+        ? subtaskPolicy
+        : 'auto',
+    memoryEnabled: memoryEnabled !== false,
+  };
+}
+
 function getConfig() {
   const cfg = vscode.workspace.getConfiguration('auggieChat');
   return {
-    model: cfg.get<string>('defaultModel', 'sonnet4.5') as ModelId,
+    model: cfg.get<string>('defaultModel', 'auto') as ModelId,
     thinkingEffort: cfg.get<ThinkingEffort>('thinkingEffort', 'medium'),
     appMode: cfg.get<AppMode>('appMode', 'interactive'),
     permissionProfile: cfg.get<PermissionProfile>('permissionProfile', 'assisted'),
@@ -127,6 +170,7 @@ function getConfig() {
     cosmosBaseUrl: cfg.get<string>('cosmosBaseUrl', 'https://cosmos.augmentcode.com'),
     auggiePath: cfg.get<string>('auggiePath', 'auggie'),
     apiUrl: cfg.get<string>('apiUrl', ''),
+    auto: readAutoSettings(),
   };
 }
 
@@ -212,6 +256,25 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private activeParentTask = '';
   private readonly temporaryImagePaths = new Set<string>();
   private latestTerminalContext: { name: string; command: string; cwd: string; output: string } | null = null;
+  private autoSettings: AutoSettings = { ...DEFAULT_AUTO_SETTINGS };
+  private autoMemory: AutoMemory;
+  private priorAutoRoute?: PriorRouteMemory;
+  /** Resolved route for the in-flight parent turn (subtask inherit). */
+  private activeTurnRoute?: TurnModelRoute;
+  private lastTurnRouteById = new Map<string, TurnModelRoute>();
+  private turnToolErrors = new Map<string, number>();
+  private turnCancelled = new Set<string>();
+  private turnPermissionDenied = new Set<string>();
+  private escalationHold = false;
+  private pendingEscalation?: {
+    requestId: string;
+    turnId: string;
+    prompt: string;
+    attachments: ContextAttachment[];
+    next: TurnModelRoute;
+  };
+  private lastUserPrompt = '';
+  private lastUserAttachments: ContextAttachment[] = [];
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -219,7 +282,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   ) {
     const cfg = getConfig();
     this.model = cfg.model;
-    this.runtimeModel = this.model;
+    // Never seed ACP with virtual Auto ids (auto / auto:efficient / auto:max).
+    this.runtimeModel = isAutoSelection(cfg.model) ? '' : cfg.model;
     this.thinkingEffort = cfg.thinkingEffort;
     this.appMode = cfg.appMode;
     this.permissionProfile = cfg.permissionProfile;
@@ -235,6 +299,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.cosmosPrivate = cfg.cosmosPrivate;
     this.enableToolSearch = cfg.enableToolSearch;
     this.importIdeMcp = cfg.importIdeMcp;
+    this.autoSettings = cfg.auto;
     this.mcpConfigPath = path.join(globalStorageUri.fsPath, 'merged-mcp.json');
     this.gitRulePath = path.join(globalStorageUri.fsPath, 'git-identity.md');
     fs.mkdirSync(globalStorageUri.fsPath, { recursive: true });
@@ -245,6 +310,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     fs.writeFileSync(this.gitRulePath, GIT_IDENTITY_RULE, 'utf8');
     this.usageLedgerPath = path.join(globalStorageUri.fsPath, 'usage-ledger.json');
     this.usage = summarizeLedger(this.usageLedgerPath, null);
+    this.autoMemory = new AutoMemory(
+      globalStorageUri.fsPath,
+      (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? cfg.cosmosFolder) || 'no-workspace',
+      { enabled: cfg.auto.memoryEnabled },
+    );
 
     this.manager = new AuggieManager((msg) => this.onManagerMessage(msg), {
       model: this.runtimeModel,
@@ -317,8 +387,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           return;
         }
         const next = getConfig();
+        const needsAcpRestart =
+          e.affectsConfiguration('auggieChat.appMode') ||
+          e.affectsConfiguration('auggieChat.permissionProfile') ||
+          e.affectsConfiguration('auggieChat.sandboxTerminal') ||
+          e.affectsConfiguration('auggieChat.thinkingEffort') ||
+          e.affectsConfiguration('auggieChat.cloudMode') ||
+          e.affectsConfiguration('auggieChat.enableToolSearch') ||
+          e.affectsConfiguration('auggieChat.importIdeMcp') ||
+          e.affectsConfiguration('auggieChat.auggiePath') ||
+          e.affectsConfiguration('auggieChat.apiUrl');
         this.model = next.model;
-        this.runtimeModel = this.initialRuntimeModel(this.model);
+        this.runtimeModel = this.resolveRuntimeModel(this.model, this.runtimeModel);
         this.thinkingEffort = next.thinkingEffort;
         this.appMode = next.appMode;
         this.permissionProfile = next.permissionProfile;
@@ -333,6 +413,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.cosmosPrivate = next.cosmosPrivate;
         this.enableToolSearch = next.enableToolSearch;
         this.importIdeMcp = next.importIdeMcp;
+        this.autoSettings = next.auto;
         this.manager.updateSettings({
           model: this.runtimeModel,
           thinkingEffort: next.thinkingEffort,
@@ -352,6 +433,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           apiUrl: next.apiUrl || undefined,
           mcpConfigPath: this.mcpConfigPath,
         });
+        if (needsAcpRestart && this.auth.phase === 'ok') {
+          void this.restartKeepingContext();
+        }
         void this.pushInitState();
       }),
     );
@@ -372,6 +456,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     webviewView.webview.onDidReceiveMessage(
       (msg: WebviewToExtensionMessage) => {
         void this.handleMessage(msg);
+      },
+      undefined,
+      this.disposables,
+    );
+    webviewView.onDidDispose(
+      () => {
+        if (this.view === webviewView) {
+          this.view = undefined;
+        }
       },
       undefined,
       this.disposables,
@@ -415,6 +508,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       sessions: this.manager.listSessions(),
       agentChanges: this.publicAgentChangeReviews().filter((review) => !review.subtaskId),
       backgroundTasks: this.backgroundTaskSummaries(),
+      autoSettings: this.autoSettings,
     });
     this.updateStatusItem();
   }
@@ -444,6 +538,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const catalog = await refreshModelCatalog(cfg.auggiePath);
       this.models = catalog.models;
 
+      if (!catalog.models.length) {
+        // Offline / expired token / empty catalog — do not start an ACP restart loop.
+        this.post({
+          type: 'clientStatus',
+          ready: false,
+          message:
+            'No models returned from your Augment account. Check your network connection or run `auggie login`, then Restart Client.',
+        });
+        await this.pushInitState();
+        this.bootstrapped = true;
+        return;
+      }
+
       const configured = vscode.workspace
         .getConfiguration('auggieChat')
         .get<boolean>('defaultModelConfigured', false);
@@ -468,7 +575,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
       }
 
-      this.runtimeModel = this.initialRuntimeModel(this.model);
+      this.runtimeModel = this.resolveRuntimeModel(this.model, this.runtimeModel);
       this.manager.updateSettings({
         model: this.runtimeModel,
         thinkingEffort: this.thinkingEffort,
@@ -565,7 +672,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           .getConfiguration('auggieChat')
           .update('defaultModelConfigured', false, vscode.ConfigurationTarget.Global);
         this.models = [];
-        this.recreateManager();
+        await this.recreateManager();
         this.bootstrapped = false;
         await this.bootstrap();
         break;
@@ -580,8 +687,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.model = valid;
         }
         const previousRuntimeModel = this.runtimeModel;
-        this.runtimeModel = this.initialRuntimeModel(this.model);
-        if (this.auth.phase === 'ok' && previousRuntimeModel !== this.runtimeModel) {
+        this.runtimeModel = this.resolveRuntimeModel(this.model, previousRuntimeModel);
+        if (
+          this.auth.phase === 'ok' &&
+          !isAutoSelection(this.model) &&
+          previousRuntimeModel !== this.runtimeModel
+        ) {
           await this.manager.setModelForNextTurn(this.runtimeModel);
         } else {
           this.manager.updateSettings({ model: this.runtimeModel });
@@ -604,8 +715,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const picked = await ensureDefaultModel(catalog);
         if (picked) {
           this.model = picked;
-          this.runtimeModel = this.initialRuntimeModel(this.model);
-          await this.manager.setModelForNextTurn(this.runtimeModel);
+          this.runtimeModel = this.resolveRuntimeModel(this.model, this.runtimeModel);
+          if (!isAutoSelection(this.model)) {
+            await this.manager.setModelForNextTurn(this.runtimeModel);
+          } else {
+            this.manager.updateSettings({ model: this.runtimeModel });
+          }
         }
         await this.pushInitState();
         break;
@@ -644,7 +759,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         const expanded = this.expandSlashCommand(msg.prompt, attachments);
         attachments = expanded.attachments;
-        const route = this.routeForTurn();
+        this.lastUserPrompt = expanded.prompt;
+        this.lastUserAttachments = attachments;
+        const route = this.routeForTurn(expanded.prompt, attachments);
+        if (route.blocked) {
+          this.post({
+            type: 'error',
+            message:
+              route.routeReason ??
+              'All Auto models are disabled in Settings. Enable at least one model in Auto Routing or select a fixed model.',
+          });
+          break;
+        }
         const temporaryImages = attachments
           .filter((attachment) => this.temporaryImagePaths.has(attachment.path))
           .map((attachment) => attachment.path);
@@ -698,7 +824,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
 
       case 'cancelPrompt':
+        for (const turnId of this.lastTurnRouteById.keys()) {
+          this.turnCancelled.add(turnId);
+        }
         await this.manager.cancel();
+        break;
+
+      case 'retryWithHeavierModel':
+        await this.retryWithHeavierModel(msg.turnId);
+        break;
+
+      case 'escalationResponse':
+        await this.handleEscalationResponse(msg.requestId, msg.action, msg.modelId);
+        break;
+
+      case 'setAutoSettings':
+        await this.applyAutoSettings(msg.settings);
+        break;
+
+      case 'resetAutoSettings':
+        await this.applyAutoSettings({ ...DEFAULT_AUTO_SETTINGS }, true);
         break;
 
       case 'openBackgroundSubtask':
@@ -746,7 +891,55 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
 
       case 'deleteSession':
-        await this.deleteSession(msg.sessionId);
+        await this.deleteSessions([msg.sessionId]);
+        break;
+
+      case 'deleteSessions':
+        await this.deleteSessions(msg.sessionIds);
+        break;
+
+      case 'duplicateSession':
+        await this.duplicateSession(msg.sessionId);
+        break;
+
+      case 'renameSession':
+        await this.renameSession(msg.sessionId, msg.title);
+        break;
+
+      case 'copySessionTranscript':
+        await this.copySessionTranscript(msg.sessionId);
+        break;
+
+      case 'exportSessionTranscript':
+        await this.exportSessionTranscript(msg.sessionId);
+        break;
+
+      case 'deleteCosmosSession':
+        await this.deleteCosmosSessions([msg.agentId]);
+        break;
+
+      case 'deleteCosmosSessions':
+        await this.deleteCosmosSessions(msg.agentIds);
+        break;
+
+      case 'renameCosmosSession':
+        await this.renameCosmosSession(msg.agentId, msg.name);
+        break;
+
+      case 'archiveCosmosSession':
+        await this.setCosmosSessionArchived(msg.agentId, true);
+        break;
+
+      case 'unarchiveCosmosSession':
+        await this.setCosmosSessionArchived(msg.agentId, false);
+        break;
+
+      case 'pinCosmosSession':
+        await this.setCosmosSessionPinned(msg.agentId, true);
+        break;
+
+      case 'unpinCosmosSession':
+        await this.setCosmosSessionPinned(msg.agentId, false);
         break;
 
       case 'refreshUsage':
@@ -770,8 +963,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await vscode.workspace
           .getConfiguration('auggieChat')
           .update('defaultModelConfigured', true, vscode.ConfigurationTarget.Global);
-        this.runtimeModel = this.initialRuntimeModel(this.model);
-        if (this.auth.phase === 'ok') {
+        this.runtimeModel = this.resolveRuntimeModel(this.model, this.runtimeModel);
+        if (this.auth.phase === 'ok' && !isAutoSelection(this.model)) {
           await this.manager.setModelForNextTurn(this.runtimeModel);
         } else {
           this.manager.updateSettings({ model: this.runtimeModel });
@@ -781,13 +974,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       case 'setThinkingEffort':
         this.thinkingEffort = msg.effort;
+        await vscode.workspace
+          .getConfiguration('auggieChat')
+          .update('thinkingEffort', msg.effort, vscode.ConfigurationTarget.Global);
         this.manager.updateSettings({ thinkingEffort: msg.effort });
-        if (this.auth.phase === 'ok') {
-          await this.manager.restart();
-        }
+        await this.restartKeepingContext('Thinking effort updated; conversation context reattached.');
         await this.pushInitState();
         break;
-
 
       case 'setAppMode':
         this.appMode = msg.mode;
@@ -795,9 +988,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           .getConfiguration('auggieChat')
           .update('appMode', msg.mode, vscode.ConfigurationTarget.Global);
         this.manager.updateSettings({ appMode: msg.mode });
-        if (this.auth.phase === 'ok') {
-          await this.manager.restart();
-        }
+        await this.restartKeepingContext('Mode updated; conversation context reattached.');
         await this.pushInitState();
         break;
 
@@ -807,9 +998,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           .getConfiguration('auggieChat')
           .update('permissionProfile', msg.profile, vscode.ConfigurationTarget.Global);
         this.manager.updateSettings({ permissionProfile: msg.profile });
-        if (this.auth.phase === 'ok') {
-          await this.manager.restart();
-        }
+        await this.restartKeepingContext('Permissions updated; conversation context reattached.');
         await this.pushInitState();
         break;
 
@@ -819,9 +1008,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           .getConfiguration('auggieChat')
           .update('sandboxTerminal', msg.enabled, vscode.ConfigurationTarget.Global);
         this.manager.updateSettings({ sandboxTerminal: msg.enabled });
-        if (this.auth.phase === 'ok') {
-          await this.manager.restart();
-        }
+        await this.restartKeepingContext('Terminal sandbox updated; conversation context reattached.');
         await this.pushInitState();
         break;
 
@@ -1508,6 +1695,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         `Previous session notes: ${session.storagePath}`,
         'Read continuity.md, transcript.md, and key-log files there before assuming earlier context is gone.',
       ].join('\n'),
+      autoState: this.autoSettings.memoryEnabled ? this.autoMemory.stateSnippet() : undefined,
       createdAt: new Date().toISOString(),
     });
     void vscode.window.showInformationMessage(`Moving Auggie chat to ${destination}`);
@@ -1576,13 +1764,42 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       .getConfiguration('auggieChat')
       .update('defaultModelConfigured', false, vscode.ConfigurationTarget.Global);
     this.models = [];
-    this.recreateManager();
+    await this.recreateManager();
     await this.bootstrap();
   }
 
   private onManagerMessage(msg: ExtensionToWebviewMessage): void {
     if (msg.type === 'turnStart') {
       this.turnCreditBaseline.set(msg.turnId, this.usage.sessionCredits);
+      this.turnToolErrors.set(msg.turnId, 0);
+      const route: TurnModelRoute = {
+        modelId: msg.modelId,
+        modelLabel: msg.modelLabel,
+        provider: msg.provider,
+        routeReason: msg.routeReason,
+        effort: msg.effort,
+        autoMode: msg.autoMode,
+        role: msg.role,
+        escalatedFrom: msg.escalatedFrom,
+      };
+      this.lastTurnRouteById.set(msg.turnId, route);
+      this.activeTurnRoute = route;
+      this.escalationHold = false;
+      if (this.autoSettings.memoryEnabled && isAutoSelection(msg.autoMode ?? this.model)) {
+        void this.autoMemory.appendEvent({
+          sessionId: this.manager.sessionInfo.id,
+          turnId: msg.turnId,
+          eventType: msg.escalatedFrom ? (msg.effort !== msg.escalatedFrom.effort && msg.modelId === msg.escalatedFrom.modelId ? 'effort_up' : 'model_up') : 'route',
+          appMode: this.appMode,
+          autoMode: msg.autoMode ?? parseAutoMode(this.model) ?? 'auto',
+          fromModel: msg.escalatedFrom?.modelId ?? '',
+          toModel: msg.modelId,
+          effort: msg.effort ?? this.thinkingEffort,
+          reason: msg.routeReason ?? '',
+          creditDelta: null,
+          status: 'pass',
+        });
+      }
       const snapshotDirectory = path.join(this.agentChangesDirectory, this.agentSnapshotDirectoryName(msg.turnId));
       fs.mkdirSync(snapshotDirectory, { recursive: true });
       this.activeAgentTurns.set(msg.turnId, { turnId: msg.turnId, snapshotDirectory, files: new Map() });
@@ -1596,6 +1813,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         for (const filePath of msg.filePaths ?? (msg.filePath ? [msg.filePath] : [])) {
           this.captureAgentFile(filePath, turn);
         }
+      }
+    } else if (msg.type === 'toolCallEnd' && msg.status === 'error') {
+      // Permission denials surface as cancelled/error tool ends — do not count them as failures.
+      if (!this.turnPermissionDenied.has(msg.turnId)) {
+        this.turnToolErrors.set(msg.turnId, (this.turnToolErrors.get(msg.turnId) ?? 0) + 1);
       }
     }
 
@@ -1843,12 +2065,60 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
     }
 
-    if (!backgroundTask) this.post(msg);
-    else this.postBackgroundTaskSnapshot(backgroundTask);
-    if (backgroundTask) return;
+    if (backgroundTask) {
+      this.postBackgroundTaskSnapshot(backgroundTask);
+      return;
+    }
+
+    const route = this.lastTurnRouteById.get(msg.turnId);
+    if (route?.modelLabel) {
+      this.manager.recordLastRoute(route.modelLabel, route.effort ?? this.thinkingEffort);
+      this.post({ type: 'sessionsUpdated', sessions: this.manager.listSessions() });
+    }
+    const autoMode = route?.autoMode ?? parseAutoMode(this.model);
+    if (route && autoMode) {
+      this.priorAutoRoute = {
+        route,
+        completedAt: Date.now(),
+        appMode: this.appMode,
+        sessionId: this.manager.sessionInfo.id,
+        autoMode,
+      };
+    }
+    if (this.activeTurnRoute?.modelId === route?.modelId) {
+      this.activeTurnRoute = undefined;
+    }
+    if (this.autoSettings.memoryEnabled && changes.length) {
+      void this.autoMemory.updateState({
+        turnId: msg.turnId,
+        filesTouched: changes.map((change) => change.label),
+        whatChanged: changes.map((change) => `${change.kind} ${change.label}`).join('; '),
+        why: route?.routeReason ?? this.lastUserPrompt.slice(0, 200),
+      });
+    }
+
     const creditBaseline = this.turnCreditBaseline.get(msg.turnId) ?? null;
     this.turnCreditBaseline.delete(msg.turnId);
-    void this.refreshUsage(true).then(() => {
+    const toolErrors = this.turnToolErrors.get(msg.turnId) ?? 0;
+    this.turnToolErrors.delete(msg.turnId);
+    const wasCancelled = this.turnCancelled.has(msg.turnId);
+    this.turnCancelled.delete(msg.turnId);
+    const wasPermissionDenied = this.turnPermissionDenied.has(msg.turnId);
+    this.turnPermissionDenied.delete(msg.turnId);
+    const willEscalate = shouldAutoEscalate({
+      isAuto: Boolean(route?.autoMode),
+      toolErrors,
+      wasCancelled,
+      wasPermissionDenied,
+    });
+    // Hold busy before turnEnd so the composer does not flash idle between attempt and retry.
+    if (willEscalate) {
+      this.escalationHold = true;
+      this.post({ type: 'autoEscalationHold', turnId: msg.turnId });
+    }
+    this.post(msg);
+
+    void this.refreshUsage(true).then(async () => {
       const sessionCredits = this.usage.sessionCredits;
       const creditDelta = creditBaseline !== null && sessionCredits !== null
         ? Math.max(0, sessionCredits - creditBaseline)
@@ -1860,16 +2130,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         sessionCredits,
         unit: this.usage.sessionUnit,
       });
-    });
-    const cue = this.pendingBrowserHighlight;
-    if (cue) {
-      this.pendingBrowserHighlight = '';
-      this.post({ type: 'userEcho', text: cue });
-      const route = this.routeForTurn(cue, []);
-      if (route) {
-        setTimeout(() => void this.manager.sendPrompt(cue, [], route), 0);
+      if (this.autoSettings.memoryEnabled && route?.autoMode) {
+        await this.autoMemory.appendEvent({
+          sessionId: this.manager.sessionInfo.id,
+          turnId: msg.turnId,
+          eventType: 'route',
+          appMode: this.appMode,
+          autoMode: route.autoMode,
+          fromModel: '',
+          toModel: route.modelId,
+          effort: route.effort ?? this.thinkingEffort,
+          reason: route.routeReason ?? '',
+          creditDelta,
+          status: wasCancelled
+            ? 'cancelled'
+            : wasPermissionDenied
+              ? 'denied'
+              : toolErrors >= 2
+                ? 'fail'
+                : 'pass',
+        });
       }
+      if (willEscalate && route) {
+        await this.maybeEscalate(msg.turnId, route, 'Tool/test failure retry');
+      }
+    });
+    // Do not race browser markup against Auto escalation / retry.
+    if (!willEscalate) {
+      this.flushPendingBrowserHighlight();
     }
+  }
+
+  private flushPendingBrowserHighlight(): void {
+    const cue = this.pendingBrowserHighlight;
+    if (!cue || this.escalationHold || this.manager.isTurning) {
+      return;
+    }
+    this.pendingBrowserHighlight = '';
+    this.post({ type: 'userEcho', text: cue });
+    this.lastUserPrompt = cue;
+    this.lastUserAttachments = [];
+    const nextRoute = this.routeForTurn(cue, []);
+    setTimeout(() => void this.manager.sendPrompt(cue, [], nextRoute), 0);
   }
 
   private async applyAgentFileState(
@@ -2088,6 +2390,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.usageInFlight = true;
     try {
       const cfg = getConfig();
+      const backgroundBusy = [...this.backgroundSubtasks.values()].some(
+        (task) => task.summary.state === 'starting' || task.summary.state === 'running',
+      );
       const result = await collectCreditSummary({
         ledgerPath: this.usageLedgerPath,
         workspaceRoot: this.manager.workspaceRoot,
@@ -2095,6 +2400,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         currentChatAuggieId: this.currentChatAuggieId,
         assignLatestToChat: assignToCurrentChat,
         includeHistory: !assignToCurrentChat,
+        preferSessionId: assignToCurrentChat ? this.manager.acpSessionId : null,
+        allowRebindCurrentChat: !backgroundBusy,
       });
       this.currentChatAuggieId = result.currentChatAuggieId;
       this.usage = result.summary;
@@ -2126,21 +2433,343 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return this.models.map((model) => ({ ...model }));
   }
 
-  private initialRuntimeModel(selection = this.model): ModelId {
-    return selection;
-  }
-
-  private routeForTurn(): TurnModelRoute {
-    const model = this.models.find((candidate) => candidate.id === this.model);
-    this.runtimeModel = this.model;
-    return routeForFixedModel(model, this.model);
-  }
-
-  private routeForSubtask(): TurnModelRoute {
-    return routeForFixedModel(
-      this.models.find((candidate) => candidate.id === this.model),
-      this.model,
+  /**
+   * Concrete ACP model id only. Virtual Auto picker values must never reach auggie.
+   * Passing `auto` / `auto:efficient` / `auto:max` closes the ACP session immediately.
+   */
+  private resolveRuntimeModel(selection = this.model, fallback = this.runtimeModel): ModelId {
+    if (selection && !isAutoSelection(selection)) {
+      return selection;
+    }
+    if (fallback && !isAutoSelection(fallback)) {
+      return fallback;
+    }
+    return (
+      this.models.find((model) => !/prism/i.test(`${model.id} ${model.label}`))?.id ??
+      this.models[0]?.id ??
+      ''
     );
+  }
+
+  private wantsStateMd(prompt: string): boolean {
+    return /\b(why|rationale|reason|what changed|remind me|earlier)\b/i.test(prompt);
+  }
+
+  private routeForTurn(prompt = '', attachments: ContextAttachment[] = []): TurnModelRoute {
+    this.autoSettings = readAutoSettings();
+    const stateHint = this.autoSettings.memoryEnabled && this.wantsStateMd(prompt);
+    if (stateHint) {
+      const snippet = this.autoMemory.stateSnippet();
+      if (snippet) {
+        this.manager.importContinuity(`[Auto state.md]\n${snippet}`);
+      }
+    }
+
+    let route = routeTurn({
+      prompt,
+      attachments,
+      appMode: this.appMode,
+      selection: this.model,
+      thinkingEffort: this.thinkingEffort,
+      catalog: this.models,
+      settings: this.autoSettings,
+      prior: this.priorAutoRoute,
+      sessionId: this.manager.sessionInfo.id,
+      stateMdHint: stateHint,
+    });
+
+    if (isAutoSelection(this.model) && this.surface === 'cosmos' && this.cloudMode) {
+      // Prefer live switch; if the resolved model is unavailable on Cosmos, keep a clear label.
+      const stillListed = this.models.some((model) => model.id === route.modelId);
+      if (!stillListed) {
+        route = {
+          modelId: this.runtimeModel || this.models[0]?.id || this.model,
+          modelLabel: 'Cosmos Default',
+          provider: 'Cosmos',
+          routeReason: 'Cosmos Default · client Auto catalog miss',
+          effort: route.effort ?? this.thinkingEffort,
+          autoMode: parseAutoMode(this.model),
+          role: route.role,
+        };
+      }
+    }
+
+    if (!route.blocked && route.modelId) {
+      this.runtimeModel = route.modelId;
+    }
+    return route;
+  }
+
+  private routeForSubtask(title: string, task: string): TurnModelRoute {
+    this.autoSettings = readAutoSettings();
+    const parentRoute = this.activeTurnRoute;
+    const route = routeSubtask({
+      title,
+      task,
+      selection: this.model,
+      thinkingEffort: this.thinkingEffort,
+      catalog: this.models,
+      settings: this.autoSettings,
+      parentRoute,
+    });
+    if (this.autoSettings.memoryEnabled && route.autoMode) {
+      void this.autoMemory.appendEvent({
+        sessionId: this.manager.sessionInfo.id,
+        turnId: `subtask-${Date.now()}`,
+        eventType: 'subtask_route',
+        appMode: this.appMode,
+        autoMode: route.autoMode,
+        fromModel: parentRoute?.modelId ?? '',
+        toModel: route.modelId,
+        effort: route.effort ?? this.thinkingEffort,
+        reason: route.routeReason ?? title,
+        creditDelta: null,
+        status: 'pass',
+      });
+    }
+    return route;
+  }
+
+  private async applyAutoSettings(
+    partial: Partial<AutoSettings>,
+    reset = false,
+  ): Promise<void> {
+    const next: AutoSettings = reset
+      ? { ...DEFAULT_AUTO_SETTINGS }
+      : {
+          ...readAutoSettings(),
+          ...partial,
+          ...(partial.enabledModels ? { enabledModels: { ...partial.enabledModels } } : {}),
+          ...(partial.roleOverrides ? { roleOverrides: { ...partial.roleOverrides } } : {}),
+        };
+    if (reset) {
+      next.enabledModels = {};
+      next.roleOverrides = {};
+    }
+    const cfg = vscode.workspace.getConfiguration('auggieChat');
+    await cfg.update('auto.enabledModels', next.enabledModels, vscode.ConfigurationTarget.Global);
+    await cfg.update('auto.roleOverrides', next.roleOverrides, vscode.ConfigurationTarget.Global);
+    await cfg.update('auto.escalationPolicy', next.escalationPolicy, vscode.ConfigurationTarget.Global);
+    await cfg.update('auto.bumpEffortFirst', next.bumpEffortFirst, vscode.ConfigurationTarget.Global);
+    await cfg.update('auto.subtaskPolicy', next.subtaskPolicy, vscode.ConfigurationTarget.Global);
+    await cfg.update('auto.memoryEnabled', next.memoryEnabled, vscode.ConfigurationTarget.Global);
+    this.autoSettings = next;
+    this.refreshAutoMemory();
+    this.post({ type: 'autoSettingsUpdated', settings: next });
+  }
+
+  private refreshAutoMemory(): void {
+    this.autoSettings = readAutoSettings();
+    this.autoMemory = new AutoMemory(
+      this.globalStorageUri.fsPath,
+      (this.manager.workspaceRoot ?? this.cosmosFolder) || 'no-workspace',
+      { enabled: this.autoSettings.memoryEnabled },
+    );
+  }
+
+  private releaseEscalationHold(turnId?: string): void {
+    if (!this.escalationHold) {
+      return;
+    }
+    this.escalationHold = false;
+    this.post({ type: 'autoEscalationReleased', turnId });
+    this.flushPendingBrowserHighlight();
+  }
+
+  private async restartKeepingContext(notice?: string): Promise<void> {
+    if (this.auth.phase !== 'ok') {
+      return;
+    }
+    await this.manager.restartWithConversationContext('settings changed');
+    if (notice) {
+      this.post({ type: 'notice', message: notice });
+    }
+  }
+
+  private async maybeEscalate(
+    turnId: string,
+    current: TurnModelRoute,
+    reason: string,
+  ): Promise<void> {
+    this.autoSettings = readAutoSettings();
+    try {
+      const next = getNextEscalationStep({
+        current,
+        catalog: this.models,
+        settings: this.autoSettings,
+        reason,
+      });
+      if (!next) {
+        this.releaseEscalationHold(turnId);
+        return;
+      }
+      const kind = next.modelId === current.modelId ? 'effort_up' : 'model_up';
+      if (next.requiresConfirmation || this.autoSettings.escalationPolicy === 'confirm') {
+        const requestId = `escalate-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+        this.pendingEscalation = {
+          requestId,
+          turnId,
+          prompt: this.lastUserPrompt,
+          attachments: this.lastUserAttachments,
+          next,
+        };
+        this.escalationHold = true;
+        this.post({ type: 'autoEscalationHold', turnId, waitingForConfirm: true });
+        this.post({
+          type: 'autoEscalationConfirm',
+          requestId,
+          turnId,
+          fromModel: current.modelLabel,
+          toModel: next.modelLabel,
+          fromEffort: current.effort,
+          toEffort: next.effort,
+          reason,
+          models: resolveEligibleCatalog(this.models, this.autoSettings),
+        });
+        return;
+      }
+      this.escalationHold = true;
+      this.post({ type: 'autoEscalationHold', turnId });
+      this.post({
+        type: 'autoEscalationBanner',
+        turnId,
+        kind,
+        fromModel: current.modelLabel,
+        toModel: next.modelLabel,
+        fromEffort: current.effort,
+        toEffort: next.effort,
+        reason,
+      });
+      await this.runEscalatedTurn(next, reason);
+    } catch (err) {
+      this.releaseEscalationHold(turnId);
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Auto escalation failed: ${message}` });
+    }
+  }
+
+  private async runEscalatedTurn(next: TurnModelRoute, reason: string): Promise<void> {
+    try {
+      if (this.autoSettings.memoryEnabled) {
+        void this.autoMemory.appendEvent({
+          sessionId: this.manager.sessionInfo.id,
+          turnId: `escalate-${Date.now()}`,
+          eventType: next.modelId === next.escalatedFrom?.modelId ? 'effort_up' : 'model_up',
+          appMode: this.appMode,
+          autoMode: next.autoMode ?? parseAutoMode(this.model) ?? 'auto',
+          fromModel: next.escalatedFrom?.modelId ?? '',
+          toModel: next.modelId,
+          effort: next.effort ?? this.thinkingEffort,
+          reason,
+          creditDelta: null,
+          status: 'pass',
+        });
+      }
+      const prompt = this.lastUserPrompt.trim() || 'Continue and recover from the previous failure.';
+      await this.manager.sendPrompt(prompt, this.lastUserAttachments, next);
+    } catch (err) {
+      this.releaseEscalationHold();
+      throw err;
+    }
+  }
+
+  private async retryWithHeavierModel(turnId: string): Promise<void> {
+    const current = this.lastTurnRouteById.get(turnId) ?? this.priorAutoRoute?.route;
+    if (!current) {
+      this.post({ type: 'notice', message: 'No prior Auto route is available to escalate.' });
+      return;
+    }
+    if (this.autoSettings.memoryEnabled) {
+      void this.autoMemory.appendEvent({
+        sessionId: this.manager.sessionInfo.id,
+        turnId,
+        eventType: 'manual_retry',
+        appMode: this.appMode,
+        autoMode: current.autoMode ?? parseAutoMode(this.model) ?? 'auto',
+        fromModel: current.modelId,
+        toModel: '',
+        effort: current.effort ?? this.thinkingEffort,
+        reason: 'Manual retry with heavier model',
+        creditDelta: null,
+        status: 'pass',
+      });
+    }
+    const next = getNextEscalationStep({
+      current,
+      catalog: this.models,
+      settings: readAutoSettings(),
+      reason: 'Manual retry with heavier model',
+      isManual: true,
+    });
+    if (!next) {
+      this.post({ type: 'notice', message: 'No heavier Auto model is available.' });
+      return;
+    }
+    this.escalationHold = true;
+    this.post({ type: 'autoEscalationHold', turnId });
+    this.post({
+      type: 'autoEscalationBanner',
+      turnId,
+      kind: next.modelId === current.modelId ? 'effort_up' : 'model_up',
+      fromModel: current.modelLabel,
+      toModel: next.modelLabel,
+      fromEffort: current.effort,
+      toEffort: next.effort,
+      reason: 'Manual retry with heavier model',
+    });
+    try {
+      await this.runEscalatedTurn(next, 'Manual retry with heavier model');
+    } catch (err) {
+      this.releaseEscalationHold(turnId);
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Manual retry failed: ${message}` });
+    }
+  }
+
+  private async handleEscalationResponse(
+    requestId: string,
+    action: 'approve' | 'cancel' | 'pick',
+    modelId?: string,
+  ): Promise<void> {
+    const pending = this.pendingEscalation;
+    if (!pending || pending.requestId !== requestId) {
+      return;
+    }
+    this.pendingEscalation = undefined;
+    if (action === 'cancel') {
+      this.releaseEscalationHold(pending.turnId);
+      return;
+    }
+    let next = pending.next;
+    if (action === 'pick' && modelId) {
+      const model = resolveEligibleCatalog(this.models, readAutoSettings()).find(
+        (candidate) => candidate.id === modelId,
+      );
+      if (!model) {
+        this.releaseEscalationHold(pending.turnId);
+        this.post({ type: 'notice', message: 'That model is unavailable or disabled for Auto routing. Choose an enabled model and try again.' });
+        return;
+      }
+      next = {
+        ...routeForFixedModel(model, modelId, 'high'),
+        autoMode: pending.next.autoMode,
+        escalatedFrom: {
+          modelId: pending.next.escalatedFrom?.modelId ?? pending.next.modelId,
+          modelLabel: pending.next.escalatedFrom?.modelLabel ?? pending.next.modelLabel,
+          effort: pending.next.escalatedFrom?.effort ?? pending.next.effort,
+        },
+        routeReason: `User picked ${model.label}`,
+      };
+    }
+    this.escalationHold = true;
+    this.post({ type: 'autoEscalationHold', turnId: pending.turnId });
+    try {
+      await this.runEscalatedTurn(next, next.routeReason ?? 'Approved escalation');
+    } catch (err) {
+      this.releaseEscalationHold(pending.turnId);
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Approved escalation failed: ${message}` });
+    }
   }
 
   private syncBackgroundSubtaskHooks(): void {
@@ -2185,7 +2814,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (running >= 3) {
       return JSON.stringify({ ok: false, message: 'Three background tasks are already running. Wait for one or stop it before starting another.' });
     }
-    const route = this.routeForSubtask();
+    const route = this.routeForSubtask(title, task);
 
     const id = `task-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
     const now = Date.now();
@@ -2193,7 +2822,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const backgroundRoot = path.join(this.globalStorageUri.fsPath, 'background-subtasks');
     const manager = new AuggieManager((msg) => this.onBackgroundSubtaskMessage(id, msg), {
       model: route.modelId,
-      thinkingEffort: this.thinkingEffort,
+      thinkingEffort: route.effort ?? this.thinkingEffort,
       appMode: this.appMode,
       permissionProfile: this.permissionProfile,
       sandboxTerminal: this.sandboxTerminal,
@@ -2367,8 +2996,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (separator > 0) {
       const taskId = requestId.slice(0, separator);
       const originalRequestId = requestId.slice(separator + 2);
-      this.backgroundSubtasks.get(taskId)?.manager.resolvePermission(originalRequestId, optionId, approved);
+      const subManager = this.backgroundSubtasks.get(taskId)?.manager;
+      if (!approved) {
+        const turnId = subManager?.activeTurnId;
+        if (turnId) {
+          this.turnPermissionDenied.add(turnId);
+        }
+      }
+      subManager?.resolvePermission(originalRequestId, optionId, approved);
       return;
+    }
+    if (!approved) {
+      // Scope deny to the live main-chat turn only — never blanket every tracked turn.
+      const turnId = this.manager.activeTurnId;
+      if (turnId) {
+        this.turnPermissionDenied.add(turnId);
+      }
     }
     this.manager.resolvePermission(requestId, optionId, approved);
   }
@@ -2808,24 +3451,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
-  private transcriptForSession(sessionId?: string): string {
+  private async transcriptForSession(sessionId?: string): Promise<string> {
     if (!sessionId || sessionId === this.manager.sessionInfo.id) {
       return '';
     }
-    const saved = this.manager.listSessions().find((session) => session.id === sessionId);
-    if (!saved) {
-      return '';
-    }
-    try {
-      return fs.readFileSync(path.join(saved.storagePath, 'transcript.md'), 'utf8');
-    } catch {
-      return '';
-    }
+    return this.manager.readSessionTranscript(sessionId);
   }
 
   private async pushChatToCosmos(sessionId?: string): Promise<void> {
     const cfg = getConfig();
-    const savedTranscript = this.transcriptForSession(sessionId).trim();
+    const savedTranscript = (await this.transcriptForSession(sessionId)).trim();
     const transcript = (savedTranscript || (await this.manager.readTranscript())).trim().slice(-8000);
     this.surface = 'cosmos';
     this.cloudMode = true;
@@ -2933,17 +3568,208 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: 'notice', message: 'Cosmos Advisor is setting up a web agent.' });
   }
 
-  private async deleteSession(sessionId: string): Promise<void> {
-    const saved = this.manager.listSessions().find((session) => session.id === sessionId);
-    if (!saved) {
-      this.post({ type: 'notice', message: 'That saved session is already gone.' });
+  private async deleteSessions(sessionIds: string[]): Promise<void> {
+    const ids = [...new Set(sessionIds.map((id) => id.trim()).filter(Boolean))];
+    if (!ids.length) {
+      this.post({ type: 'notice', message: 'No chats selected to delete.' });
       return;
     }
-    if (this.manager.sessionInfo.id === sessionId) {
-      await this.manager.newSession();
+    const known = this.manager.listSessions();
+    const titles = new Map(known.map((session) => [session.id, session.title || 'saved chat']));
+    const missing = ids.filter((id) => !titles.has(id));
+    const deletingCurrent = ids.includes(this.manager.sessionInfo.id);
+    const result = await this.manager.deleteSessions(ids);
+    if (result.failed.length && !result.deleted.length) {
+      this.post({
+        type: 'error',
+        message: `Could not delete chat${result.failed.length === 1 ? '' : 's'}: ${result.failed
+          .map((item) => item.reason)
+          .join('; ')}`,
+      });
+      await this.pushInitState();
+      return;
     }
-    fs.rmSync(saved.storagePath, { recursive: true, force: true });
+    const deletedLabel =
+      result.deleted.length === 1
+        ? `Deleted “${titles.get(result.deleted[0]) || 'saved chat'}”.`
+        : `Deleted ${result.deleted.length} chats.`;
+    const extras: string[] = [];
+    if (deletingCurrent) {
+      extras.push('Started a new empty conversation.');
+    }
+    if (missing.length) {
+      extras.push(`${missing.length} were already gone.`);
+    }
+    if (result.failed.length) {
+      extras.push(`${result.failed.length} failed.`);
+    }
+    this.post({
+      type: 'notice',
+      message: [deletedLabel, ...extras].filter(Boolean).join(' '),
+    });
     await this.pushInitState();
+  }
+
+  private async duplicateSession(sessionId: string): Promise<void> {
+    const copy = await this.manager.duplicateSession(sessionId);
+    if (!copy) {
+      this.post({ type: 'notice', message: 'That chat could not be duplicated.' });
+      return;
+    }
+    this.post({ type: 'sessionsUpdated', sessions: this.manager.listSessions() });
+    const opened = await this.manager.openSession(copy.id);
+    if (!opened) {
+      this.post({ type: 'notice', message: `Duplicated as “${copy.title}”, but it could not be opened.` });
+      await this.pushInitState();
+      return;
+    }
+    this.currentChatAuggieId = null;
+    this.usage = summarizeLedger(this.usageLedgerPath, null);
+    this.post({ type: 'notice', message: `Duplicated as “${copy.title}”.` });
+    await this.openView();
+    await this.pushInitState();
+  }
+
+  private async deleteCosmosSessions(agentIds: string[]): Promise<void> {
+    const ids = [...new Set(agentIds.map((id) => id.trim()).filter(Boolean))];
+    if (!ids.length) {
+      this.post({ type: 'notice', message: 'No Cosmos chats selected to delete.' });
+      return;
+    }
+    const cfg = getConfig();
+    const deleted: string[] = [];
+    const failed: string[] = [];
+    for (const agentId of ids) {
+      const result = await deleteCosmosSession({
+        auggiePath: cfg.auggiePath,
+        agentId,
+      });
+      if (result.ok) {
+        deleted.push(agentId);
+      } else {
+        failed.push(result.detail);
+      }
+    }
+    if (deleted.includes(this.cosmosAgentId)) {
+      this.cosmosAgentId = '';
+      await this.saveChatConfig('cosmosAgentId', '');
+    }
+    if (deleted.length) {
+      this.agents = this.agents.filter((agent) => !deleted.includes(agent.id));
+    }
+    if (failed.length && !deleted.length) {
+      this.post({ type: 'error', message: failed[0] || 'Could not delete Cosmos chat.' });
+      await this.refreshCosmos();
+      return;
+    }
+    const parts = [
+      deleted.length === 1 ? 'Deleted Cosmos chat.' : `Deleted ${deleted.length} Cosmos chats.`,
+    ];
+    if (failed.length) {
+      parts.push(`${failed.length} failed.`);
+    }
+    this.post({ type: 'notice', message: parts.join(' ') });
+    await this.refreshCosmos();
+  }
+
+  private async renameCosmosSession(agentId: string, name: string): Promise<void> {
+    const cfg = getConfig();
+    const result = await renameCosmosSessionCli({
+      auggiePath: cfg.auggiePath,
+      agentId,
+      name,
+    });
+    if (!result.ok) {
+      this.post({ type: 'error', message: result.detail });
+      return;
+    }
+    const nextName = name.replace(/\s+/g, ' ').trim().slice(0, 120);
+    this.agents = this.agents.map((agent) =>
+      agent.id === agentId ? { ...agent, name: nextName || agent.name } : agent,
+    );
+    this.post({ type: 'notice', message: result.detail });
+    await this.refreshCosmos();
+  }
+
+  private async setCosmosSessionArchived(agentId: string, archived: boolean): Promise<void> {
+    const cfg = getConfig();
+    const result = archived
+      ? await archiveCosmosSessionCli({ auggiePath: cfg.auggiePath, agentId })
+      : await unarchiveCosmosSessionCli({ auggiePath: cfg.auggiePath, agentId });
+    if (!result.ok) {
+      this.post({ type: 'error', message: result.detail });
+      return;
+    }
+    this.agents = this.agents.map((agent) =>
+      agent.id === agentId ? { ...agent, archived } : agent,
+    );
+    this.post({ type: 'notice', message: result.detail });
+    await this.refreshCosmos();
+  }
+
+  private async setCosmosSessionPinned(agentId: string, pinned: boolean): Promise<void> {
+    const cfg = getConfig();
+    const result = pinned
+      ? await pinCosmosSessionCli({ auggiePath: cfg.auggiePath, agentId })
+      : await unpinCosmosSessionCli({ auggiePath: cfg.auggiePath, agentId });
+    if (!result.ok) {
+      this.post({ type: 'error', message: result.detail });
+      return;
+    }
+    this.agents = this.agents.map((agent) =>
+      agent.id === agentId ? { ...agent, pinned } : agent,
+    );
+    this.post({ type: 'notice', message: result.detail });
+    await this.refreshCosmos();
+  }
+
+  private async renameSession(sessionId: string, title: string): Promise<void> {
+    const renamed = this.manager.renameSession(sessionId, title);
+    if (!renamed) {
+      this.post({ type: 'notice', message: 'Enter a non-empty title to rename that chat.' });
+      return;
+    }
+    this.post({ type: 'sessionsUpdated', sessions: this.manager.listSessions() });
+    this.post({ type: 'notice', message: `Renamed chat to “${renamed}”.` });
+  }
+
+  private async copySessionTranscript(sessionId: string): Promise<void> {
+    const transcript = (await this.manager.readSessionTranscript(sessionId)).trim();
+    if (!transcript) {
+      this.post({ type: 'notice', message: 'That chat has no transcript to copy yet.' });
+      return;
+    }
+    await vscode.env.clipboard.writeText(transcript);
+    this.post({ type: 'notice', message: 'Transcript copied to the clipboard.' });
+  }
+
+  private async exportSessionTranscript(sessionId: string): Promise<void> {
+    const saved = this.manager.listSessions().find((session) => session.id === sessionId);
+    const transcript = (await this.manager.readSessionTranscript(sessionId)).trim();
+    if (!transcript) {
+      this.post({ type: 'notice', message: 'That chat has no transcript to export yet.' });
+      return;
+    }
+    const safeTitle = (saved?.title || 'chat')
+      .replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 60) || 'chat';
+    const target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(os.homedir(), `${safeTitle}.md`)),
+      filters: { Markdown: ['md'], Text: ['txt'] },
+      saveLabel: 'Export transcript',
+    });
+    if (!target) {
+      return;
+    }
+    try {
+      fs.writeFileSync(target.fsPath, transcript, 'utf8');
+      this.post({ type: 'notice', message: `Exported transcript to ${path.basename(target.fsPath)}.` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not export transcript: ${message}` });
+    }
   }
 
   private deliverBrowserHighlight(text: string): void {
@@ -3069,9 +3895,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     void this.pushInitState();
   }
 
-  private recreateManager(): void {
-    this.manager.dispose();
+  private async recreateManager(): Promise<void> {
+    await this.manager.disposeAsync();
     const cfg = getConfig();
+    this.runtimeModel = this.resolveRuntimeModel(this.model, this.runtimeModel);
     this.manager = new AuggieManager((msg) => this.onManagerMessage(msg), {
       model: this.runtimeModel,
       thinkingEffort: this.thinkingEffort,
@@ -3139,7 +3966,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   dispose(): void {
     this.activeAgentTurns.clear();
     this.disposeAgentChangeWatchers();
-    this.manager.dispose();
+    this.releaseEscalationHold();
+    for (const [taskId, record] of this.backgroundSubtasks) {
+      record.cancelRequested = true;
+      void record.manager.disposeAsync();
+      this.backgroundSubtasks.delete(taskId);
+    }
+    void this.manager.disposeAsync();
     for (const d of this.disposables) {
       d.dispose();
     }

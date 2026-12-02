@@ -38,7 +38,19 @@ function readLedger(ledgerPath: string): LedgerFile {
 
 function writeLedger(ledgerPath: string, ledger: LedgerFile): void {
   fs.mkdirSync(path.dirname(ledgerPath), { recursive: true });
-  fs.writeFileSync(ledgerPath, JSON.stringify(ledger, null, 2), 'utf8');
+  const payload = JSON.stringify(ledger, null, 2);
+  const tempPath = `${ledgerPath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tempPath, payload, 'utf8');
+  try {
+    fs.renameSync(tempPath, ledgerPath);
+  } catch {
+    fs.writeFileSync(ledgerPath, payload, 'utf8');
+    try {
+      fs.rmSync(tempPath, { force: true });
+    } catch {
+      // Best-effort cleanup of the temp write.
+    }
+  }
 }
 
 function parseJsonBlob(text: string): unknown {
@@ -193,11 +205,19 @@ export async function collectCreditSummary(options: {
   currentChatAuggieId: string | null;
   assignLatestToChat: boolean;
   includeHistory: boolean;
+  /** Prefer this ACP session id when binding “this chat” credits. */
+  preferSessionId?: string | null;
+  /**
+   * When false, never steal current-chat binding from whichever session happens
+   * to be newest (e.g. while background workers are finishing).
+   */
+  allowRebindCurrentChat?: boolean;
 }): Promise<{ summary: CreditSummary; currentChatAuggieId: string | null }> {
   const ledger = readLedger(options.ledgerPath);
   let currentId = options.currentChatAuggieId;
   let note = 'Includes Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally.';
   let failed = false;
+  const allowRebind = options.allowRebindCurrentChat !== false;
 
   try {
     if (options.includeHistory) {
@@ -220,23 +240,57 @@ export async function collectCreditSummary(options: {
       }
     }
 
+    const preferred = options.preferSessionId?.trim() || null;
+    if (preferred) {
+      remember(
+        ledger,
+        asStats(
+          await runJson(['session', 'stats', preferred, '--json'], {
+            cwd: options.workspaceRoot ?? undefined,
+            auggiePath: options.auggiePath,
+          }),
+        ),
+      );
+      if (options.assignLatestToChat) {
+        currentId = preferred;
+      }
+    }
+
     const latest = await readLatest(options);
     remember(ledger, latest);
     let chosen = latest;
-    if (options.assignLatestToChat && latest && !isRecent(latest.modified)) {
+    if (options.assignLatestToChat && !preferred && allowRebind && latest && !isRecent(latest.modified)) {
       await delay(1500);
       chosen = await readLatest(options);
       remember(ledger, chosen);
     }
     if (
       options.assignLatestToChat &&
+      !preferred &&
+      allowRebind &&
       chosen?.sessionId &&
       chosen.creditsUsed != null &&
       isRecent(chosen.modified)
     ) {
       currentId = chosen.sessionId;
+    } else if (
+      options.assignLatestToChat &&
+      !preferred &&
+      !allowRebind &&
+      currentId
+    ) {
+      // Refresh the locked chat’s own stats without adopting a background worker session.
+      remember(
+        ledger,
+        asStats(
+          await runJson(['session', 'stats', currentId, '--json'], {
+            cwd: options.workspaceRoot ?? undefined,
+            auggiePath: options.auggiePath,
+          }),
+        ),
+      );
     }
-    if (chosen && chosen.creditsUsed == null) {
+    if (chosen && chosen.creditsUsed == null && !preferred) {
       note = 'Auggie has a session, but it has not reported a credit total yet.';
     }
   } catch (error) {
