@@ -64,6 +64,10 @@ function readMeta(directory: string): SavedSession | null {
       titleLocked: Boolean(parsed.titleLocked),
       lastModelLabel: parsed.lastModelLabel,
       lastEffort: parsed.lastEffort,
+      contextUsed: parsed.contextUsed,
+      contextSize: parsed.contextSize,
+      contextPercent: parsed.contextPercent,
+      contextSource: parsed.contextSource,
     };
   } catch {
     return null;
@@ -123,6 +127,22 @@ export class SessionJournal {
       this.titleLocked = Boolean(meta?.titleLocked);
       this.lastModelLabel = meta?.lastModelLabel;
       this.lastEffort = meta?.lastEffort;
+      if (
+        typeof meta?.contextUsed === 'number' &&
+        typeof meta?.contextSize === 'number' &&
+        meta.contextSize > 0
+      ) {
+        this.usage = {
+          used: meta.contextUsed,
+          size: meta.contextSize,
+          percent:
+            typeof meta.contextPercent === 'number'
+              ? meta.contextPercent
+              : Math.min(100, Math.round((meta.contextUsed / meta.contextSize) * 1000) / 10),
+          checkpointed: (meta.contextPercent ?? 0) >= 80,
+          source: meta.contextSource,
+        };
+      }
       this.loadTranscript();
       return;
     }
@@ -312,19 +332,40 @@ export class SessionJournal {
     });
   }
 
-  updateUsage(used: number, size: number): ContextUsage {
-    const percent = size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : 0;
+  updateUsage(
+    used: number,
+    size: number,
+    source: ContextUsage['source'] = 'acp',
+  ): ContextUsage {
+    const safeUsed = Math.max(0, Math.round(used));
+    const safeSize = Math.max(0, Math.round(size));
+    const percent = safeSize > 0 ? Math.min(100, Math.round((safeUsed / safeSize) * 1000) / 10) : 0;
     this.usage = {
-      used,
-      size,
+      used: safeUsed,
+      size: safeSize,
       percent,
       checkpointed: this.usage.checkpointed || percent >= 80,
+      source,
     };
-    this.queueEvent('context_usage', `${percent}% context used`, `${used}/${size}`);
+    this.persistMeta();
+    this.queueEvent('context_usage', `${percent}% context used`, `${safeUsed}/${safeSize}`);
     if (percent >= 80) {
       this.queueWrite(() => this.writeContinuity());
     }
     return this.contextUsage();
+  }
+
+  /** Rough token estimate from the local transcript when ACP/Cosmos omit usage. */
+  estimateUsage(contextWindow: number, source: ContextUsage['source'] = 'estimated'): ContextUsage {
+    const windowSize = Math.max(8_000, Math.round(contextWindow) || 200_000);
+    const chars = this.messages.reduce((sum, message) => sum + message.text.length, 0);
+    const toolChars = this.tools.reduce(
+      (sum, tool) => sum + (tool.summary?.length ?? 0) + (tool.title?.length ?? 0),
+      0,
+    );
+    // ~4 chars/token is a coarse but useful meter until ACP emits real usage_update.
+    const used = Math.min(windowSize, Math.max(0, Math.round((chars + toolChars) / 4)));
+    return this.updateUsage(used, windowSize, source);
   }
 
   hasCheckpoint(): boolean {
@@ -381,6 +422,10 @@ export class SessionJournal {
       titleLocked: this.titleLocked || undefined,
       lastModelLabel: this.lastModelLabel,
       lastEffort: this.lastEffort,
+      contextUsed: this.usage.used || undefined,
+      contextSize: this.usage.size || undefined,
+      contextPercent: this.usage.percent || undefined,
+      contextSource: this.usage.source,
     };
     try {
       fs.writeFileSync(path.join(this.directory, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');

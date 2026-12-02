@@ -120,6 +120,8 @@ export interface ContextUsage {
   size: number;
   percent: number;
   checkpointed: boolean;
+  /** Where the meter numbers came from. */
+  source?: 'acp' | 'estimated' | 'cosmos' | 'stats';
 }
 
 export interface ChatSessionInfo {
@@ -139,6 +141,10 @@ export interface SavedSession {
   titleLocked?: boolean;
   lastModelLabel?: string;
   lastEffort?: string;
+  contextUsed?: number;
+  contextSize?: number;
+  contextPercent?: number;
+  contextSource?: ContextUsage['source'];
 }
 
 export interface AgentFileChange {

@@ -992,6 +992,87 @@ export async function downloadCosmosVfsFile(options: {
   }
 }
 
+/** Best-effort context window usage for a Cosmos agent (website-parity when CLI exposes it). */
+export async function fetchCosmosSessionContext(options: {
+  auggiePath: string;
+  agentId: string;
+}): Promise<{ used: number; size: number } | null> {
+  const agentId = options.agentId.trim();
+  if (!agentId) {
+    return null;
+  }
+  const attempts = [
+    ['cloud', 'session', 'cost', agentId, '--json'],
+    ['cloud', 'session', 'get', agentId, '--json'],
+  ];
+  for (const args of attempts) {
+    try {
+      const result = await runAuggie(args, {
+        auggiePath: options.auggiePath,
+        timeoutMs: 25000,
+      });
+      const parsed = parseJson(result.stdout);
+      const found = extractContextUsage(parsed);
+      if (found) {
+        return found;
+      }
+    } catch {
+      // Try the next command.
+    }
+  }
+  return null;
+}
+
+function extractContextUsage(value: unknown): { used: number; size: number } | null {
+  const visit = (node: unknown, depth = 0): { used: number; size: number } | null => {
+    if (!node || typeof node !== 'object' || depth > 5) {
+      return null;
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = visit(item, depth + 1);
+        if (found) {
+          return found;
+        }
+      }
+      return null;
+    }
+    const row = node as Record<string, unknown>;
+    const nested =
+      asRecord(row.contextUsage) ??
+      asRecord(row.context_usage) ??
+      asRecord(row.usage) ??
+      asRecord(row.context);
+    const used = Number(
+      row.tokens ??
+        row.used ??
+        row.promptTokens ??
+        nested?.tokens ??
+        nested?.used ??
+        nested?.promptTokens,
+    );
+    const size = Number(
+      row.contextWindow ??
+        row.size ??
+        row.maxTokens ??
+        nested?.contextWindow ??
+        nested?.size ??
+        nested?.maxTokens,
+    );
+    if (Number.isFinite(used) && Number.isFinite(size) && size > 0) {
+      return { used: Math.max(0, used), size };
+    }
+    for (const value of Object.values(row)) {
+      const found = visit(value, depth + 1);
+      if (found) {
+        return found;
+      }
+    }
+    return null;
+  };
+  return visit(value);
+}
+
 export async function removeCosmosVfsFile(options: {
   auggiePath: string;
   vfsPath: string;

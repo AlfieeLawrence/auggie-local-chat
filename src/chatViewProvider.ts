@@ -34,6 +34,7 @@ import {
   pinCosmosSession as pinCosmosSessionCli,
   renameCosmosSession as renameCosmosSessionCli,
   downloadCosmosVfsFile,
+  fetchCosmosSessionContext,
   listCosmosVfsFiles,
   parseCosmosTranscript,
   removeCosmosVfsFile,
@@ -42,6 +43,7 @@ import {
   unpinCosmosSession as unpinCosmosSessionCli,
   uploadCosmosFile,
 } from './cosmosCatalog';
+import { inferContextWindow } from './auggieManager';
 import { getCosmosConnectorsUrl, getCosmosHomeUrl, listConfiguredMcpServers } from './mcpStatus';
 import {
   ensureDefaultModel,
@@ -968,6 +970,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       case 'refreshUsage':
         void this.refreshUsage(false);
+        void this.refreshContextMeter();
         break;
 
       case 'restartClient':
@@ -2467,6 +2470,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
   }
 
+  private resolveContextWindow(): number {
+    const model =
+      this.models.find((item) => item.id === this.runtimeModel) ||
+      this.models.find((item) => item.id === this.model);
+    const declared = Number(
+      (model as { contextWindow?: number } | undefined)?.contextWindow,
+    );
+    if (Number.isFinite(declared) && declared > 0) {
+      return declared;
+    }
+    return inferContextWindow(this.runtimeModel || this.model);
+  }
+
+  private async refreshContextMeter(): Promise<void> {
+    const cfg = getConfig();
+    if (this.surface === 'cosmos' && this.cosmosAgentId) {
+      const cloud = await fetchCosmosSessionContext({
+        auggiePath: cfg.auggiePath,
+        agentId: this.cosmosAgentId,
+      });
+      if (cloud) {
+        this.manager.refreshContextUsage({
+          used: cloud.used,
+          size: cloud.size,
+          source: 'cosmos',
+        });
+        return;
+      }
+    }
+    this.manager.refreshContextUsage({
+      contextWindow: this.resolveContextWindow(),
+      source: 'estimated',
+    });
+  }
+
   private async refreshUsage(assignToCurrentChat: boolean): Promise<void> {
     if (this.usageInFlight) {
       this.usagePending = true;
@@ -2495,6 +2533,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.currentChatAuggieId = result.currentChatAuggieId;
       this.usage = result.summary;
       this.post({ type: 'usageUpdated', usage: this.usage });
+      void this.refreshContextMeter();
     } finally {
       this.usageInFlight = false;
       if (this.usagePending) {
@@ -4161,6 +4200,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     await this.openView();
     await this.pushInitState();
+    void this.refreshContextMeter();
     this.post({
       type: 'notice',
       message: messages.length

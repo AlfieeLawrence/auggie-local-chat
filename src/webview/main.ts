@@ -1325,9 +1325,17 @@ function updateContextMeter(): void {
   const ring = el('span', `context-ring${percent >= 80 ? ' warning' : ''}`);
   ring.style.setProperty('--context-percent', `${Math.max(0, Math.min(100, percent)) * 3.6}deg`);
   meter.append(ring, document.createTextNode(`${Math.round(percent)}%`));
-  meter.title = `Context: ${compactNumber(state.contextUsage.used)} / ${compactNumber(state.contextUsage.size)} tokens${
+  const source =
+    state.contextUsage.source === 'estimated'
+      ? ' · estimated from transcript'
+      : state.contextUsage.source === 'cosmos'
+        ? ' · Cosmos session'
+        : state.contextUsage.source === 'acp'
+          ? ' · live session'
+          : '';
+  meter.title = `Context: ${compactNumber(state.contextUsage.used)} / ${compactNumber(state.contextUsage.size)} tokens${source}${
     state.contextUsage.checkpointed ? ' · continuity checkpoint saved' : ''
-  }`;
+  }. Click to refresh.`;
 }
 
 function renderStatus(): void {
@@ -1449,8 +1457,16 @@ function renderStatus(): void {
   const sessionSection = el('section', 'settings-section');
   sessionSection.appendChild(el('div', 'settings-label', 'SESSION'));
   const usageRow = el('div', 'settings-value-row');
+  const sourceLabel =
+    state.contextUsage.source === 'estimated'
+      ? 'estimated'
+      : state.contextUsage.source === 'cosmos'
+        ? 'Cosmos'
+        : state.contextUsage.source === 'acp'
+          ? 'live'
+          : 'context';
   usageRow.append(
-    el('span', 'grow', `Context usage · ${state.contextUsage.percent.toFixed(1)}%`),
+    el('span', 'grow', `Context · ${state.contextUsage.percent.toFixed(1)}% (${sourceLabel})`),
     el(
       'span',
       'muted',
@@ -2439,12 +2455,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'sessionUpdated':
       state.session = msg.session;
-      state.contextUsage = {
-        used: 0,
-        size: 0,
-        percent: 0,
-        checkpointed: false,
-      };
+      // Keep last known context meter; host will push contextUsage when available.
       updateContextMeter();
       break;
 

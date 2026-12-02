@@ -30,6 +30,18 @@ function isVirtualAutoModel(modelId: string | undefined): boolean {
   return Boolean(modelId && VIRTUAL_AUTO_MODELS.has(modelId));
 }
 
+/** Best-effort context window when the account catalog omits it. */
+export function inferContextWindow(modelId: string | undefined): number {
+  const name = (modelId ?? '').toLowerCase();
+  if (/opus|sonnet|claude|gpt-5|gpt5|o3|o4|gemini-2|gemini 2|grok-4|grok4/.test(name)) {
+    return 200_000;
+  }
+  if (/haiku|flash|mini|nano|lite|small|luna|terra/.test(name)) {
+    return 128_000;
+  }
+  return 200_000;
+}
+
 export interface AuggieManagerSettings {
   model: ModelId;
   thinkingEffort: ThinkingEffort;
@@ -220,6 +232,67 @@ export class AuggieManager implements vscode.Disposable {
 
   get contextUsage() {
     return this.journal.contextUsage();
+  }
+
+  /**
+   * Prefer live ACP/client usage; otherwise estimate from the local transcript.
+   * Cosmos website meters come from the cloud — we also accept explicit overrides.
+   */
+  refreshContextUsage(options?: {
+    contextWindow?: number;
+    used?: number;
+    size?: number;
+    source?: 'acp' | 'estimated' | 'cosmos' | 'stats';
+  }): void {
+    const live = this.tryReadLiveContextUsage();
+    if (live) {
+      const usage = this.journal.updateUsage(live.used, live.size, 'acp');
+      this.emit({ type: 'contextUsage', usage });
+      return;
+    }
+    if (
+      typeof options?.used === 'number' &&
+      typeof options?.size === 'number' &&
+      options.size > 0
+    ) {
+      const usage = this.journal.updateUsage(
+        options.used,
+        options.size,
+        options.source ?? 'stats',
+      );
+      this.emit({ type: 'contextUsage', usage });
+      return;
+    }
+    const windowSize = options?.contextWindow ?? inferContextWindow(this.settings.model);
+    const usage = this.journal.estimateUsage(windowSize, options?.source ?? 'estimated');
+    this.emit({ type: 'contextUsage', usage });
+  }
+
+  private tryReadLiveContextUsage(): { used: number; size: number } | null {
+    const client = this.client as unknown as {
+      getContextUsage?: () =>
+        | { tokens?: number | null; contextWindow?: number | null; percent?: number | null }
+        | undefined;
+      session?: {
+        getContextUsage?: () =>
+          | { tokens?: number | null; contextWindow?: number | null; percent?: number | null }
+          | undefined;
+      };
+    };
+    try {
+      const raw = client?.getContextUsage?.() ?? client?.session?.getContextUsage?.();
+      if (!raw) {
+        return null;
+      }
+      const used = Number(raw.tokens);
+      const size = Number(raw.contextWindow);
+      if (!Number.isFinite(used) || !Number.isFinite(size) || size <= 0) {
+        return null;
+      }
+      return { used: Math.max(0, used), size };
+    } catch {
+      return null;
+    }
   }
 
   importContinuity(note: string): void {
@@ -872,11 +945,25 @@ export class AuggieManager implements vscode.Disposable {
     const kind = String(update.sessionUpdate ?? '');
 
     switch (kind) {
-      case 'usage_update': {
-        const used = Number(update.used ?? 0);
-        const size = Number(update.size ?? 0);
-        const usage = this.journal.updateUsage(used, size);
-        this.emit({ type: 'contextUsage', usage });
+      case 'usage_update':
+      case 'context_usage':
+      case 'context_usage_updated': {
+        const used = Number(
+          update.used ??
+            update.tokens ??
+            (update as { contextUsage?: { tokens?: number } }).contextUsage?.tokens ??
+            0,
+        );
+        const size = Number(
+          update.size ??
+            update.contextWindow ??
+            (update as { contextUsage?: { contextWindow?: number } }).contextUsage?.contextWindow ??
+            0,
+        );
+        if (size > 0) {
+          const usage = this.journal.updateUsage(used, size, 'acp');
+          this.emit({ type: 'contextUsage', usage });
+        }
         break;
       }
       case 'agent_thought_chunk':
@@ -1195,6 +1282,9 @@ export class AuggieManager implements vscode.Disposable {
         }
       }
       this.journal.logAssistant(assistantText);
+      this.refreshContextUsage({
+        contextWindow: inferContextWindow(turnRoute.modelId || this.settings.model),
+      });
       this.emit({ type: 'turnEnd', turnId, ...turnRoute });
       this.turning = false;
       this.currentTurnId = null;
