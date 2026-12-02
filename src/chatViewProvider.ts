@@ -1,5 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
+import { execFileSync } from 'child_process';
+import * as crypto from 'crypto';
 import * as vscode from 'vscode';
 import {
   getAuthSnapshot,
@@ -36,9 +38,13 @@ import {
   validateSavedDefault,
   type AvailableModel,
 } from './models';
+import { routeForFixedModel } from './modelProfiles';
 import { takeSessionHandoff, writeSessionHandoff } from './sessionHandoff';
 import type {
   AppMode,
+  AgentChangeReview,
+  AgentFileChange,
+  BackgroundSubtaskSummary,
   AuthStateView,
   ContextAttachment,
   CosmosAgent,
@@ -50,16 +56,56 @@ import type {
   CreditSummary,
   ExtensionToWebviewMessage,
   ModelId,
+  ModelOption,
   PermissionProfile,
   ThinkingEffort,
+  TurnModelRoute,
   WebviewToExtensionMessage,
 } from './types';
 import { collectCreditSummary, summarizeLedger } from './usageLedger';
 
+interface StoredAgentFileChange extends AgentFileChange {
+  beforeExisted: boolean;
+  afterExisted: boolean;
+  beforeSnapshot: string;
+  afterSnapshot: string;
+}
+
+interface StoredAgentChangeReview extends AgentChangeReview {
+  files: StoredAgentFileChange[];
+  snapshotDirectory?: string;
+}
+
+interface TrackedAgentFile {
+  path: string;
+  beforeExisted: boolean;
+  before: Buffer | null;
+  editorBefore?: string;
+}
+
+interface ActiveAgentTurn {
+  turnId: string;
+  snapshotDirectory: string;
+  files: Map<string, TrackedAgentFile>;
+  subtaskId?: string;
+}
+
+interface BackgroundSubtaskRecord {
+  summary: BackgroundSubtaskSummary;
+  manager: AuggieManager;
+  answer: string;
+  logs: string[];
+  review?: AgentChangeReview;
+  error?: string;
+  cancelRequested?: boolean;
+  finishPromise?: Promise<void>;
+  panel?: vscode.WebviewPanel;
+}
+
 function getConfig() {
   const cfg = vscode.workspace.getConfiguration('auggieChat');
   return {
-    model: cfg.get<string>('defaultModel', 'prism') as ModelId,
+    model: cfg.get<string>('defaultModel', 'sonnet4.5') as ModelId,
     thinkingEffort: cfg.get<ThinkingEffort>('thinkingEffort', 'medium'),
     appMode: cfg.get<AppMode>('appMode', 'interactive'),
     permissionProfile: cfg.get<PermissionProfile>('permissionProfile', 'assisted'),
@@ -109,6 +155,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private manager: AuggieManager;
   private disposables: vscode.Disposable[] = [];
   private model: ModelId;
+  private runtimeModel: ModelId;
   private models: AvailableModel[] = [];
   private thinkingEffort: ThinkingEffort;
   private appMode: AppMode;
@@ -150,8 +197,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private usageInFlight = false;
   private usagePending = false;
   private pendingAssign = false;
+  private usageWaiters: Array<() => void> = [];
+  private turnCreditBaseline = new Map<string, number | null>();
   private bootstrapping = false;
   private bootstrapped = false;
+  private readonly agentChangesDirectory: string;
+  private readonly agentChangesIndexPath: string;
+  private agentChangeReviews: StoredAgentChangeReview[] = [];
+  private activeAgentTurns = new Map<string, ActiveAgentTurn>();
+  private backgroundSubtasks = new Map<string, BackgroundSubtaskRecord>();
+  private activeParentTask = '';
+  private readonly temporaryImagePaths = new Set<string>();
+  private latestTerminalContext: { name: string; command: string; cwd: string; output: string } | null = null;
 
   constructor(
     private readonly extensionUri: vscode.Uri,
@@ -159,6 +216,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   ) {
     const cfg = getConfig();
     this.model = cfg.model;
+    this.runtimeModel = this.model;
     this.thinkingEffort = cfg.thinkingEffort;
     this.appMode = cfg.appMode;
     this.permissionProfile = cfg.permissionProfile;
@@ -177,12 +235,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.mcpConfigPath = path.join(globalStorageUri.fsPath, 'merged-mcp.json');
     this.gitRulePath = path.join(globalStorageUri.fsPath, 'git-identity.md');
     fs.mkdirSync(globalStorageUri.fsPath, { recursive: true });
+    this.agentChangesDirectory = path.join(globalStorageUri.fsPath, 'agent-changes');
+    this.agentChangesIndexPath = path.join(this.agentChangesDirectory, 'reviews.json');
+    fs.mkdirSync(this.agentChangesDirectory, { recursive: true });
+    this.loadAgentChangeReviews();
     fs.writeFileSync(this.gitRulePath, GIT_IDENTITY_RULE, 'utf8');
     this.usageLedgerPath = path.join(globalStorageUri.fsPath, 'usage-ledger.json');
     this.usage = summarizeLedger(this.usageLedgerPath, null);
 
     this.manager = new AuggieManager((msg) => this.onManagerMessage(msg), {
-      model: this.model,
+      model: this.runtimeModel,
       thinkingEffort: this.thinkingEffort,
       appMode: this.appMode,
       permissionProfile: this.permissionProfile,
@@ -205,6 +267,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.manager.moveSession = (folderPath) => this.moveSessionTo(folderPath);
     this.manager.shareFile = (filePath) => this.shareFileWithCosmos(filePath);
+    this.syncBackgroundSubtaskHooks();
+    const onTerminalExecutionStart = vscode.window.onDidStartTerminalShellExecution;
+    if (typeof onTerminalExecutionStart === 'function') {
+      this.disposables.push(onTerminalExecutionStart.call(vscode.window, (event) => {
+        const terminal = event.terminal;
+        const execution = event.execution;
+        const context = {
+          name: terminal.name,
+          command: execution.commandLine.value,
+          cwd: execution.cwd?.fsPath ?? '',
+          output: '',
+        };
+        this.latestTerminalContext = context;
+        void (async () => {
+          try {
+            for await (const chunk of execution.read()) {
+              context.output = (context.output + chunk).slice(-24_000);
+              this.latestTerminalContext = context;
+            }
+          } catch {
+            // Shell integration may not expose output for every terminal.
+          }
+        })();
+      }));
+    }
     setBrowserHighlightHandler((text) => this.deliverBrowserHighlight(text));
     this.disposables.push(this.createTransferStatusItems());
 
@@ -228,6 +315,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         const next = getConfig();
         this.model = next.model;
+        this.runtimeModel = this.initialRuntimeModel(this.model);
         this.thinkingEffort = next.thinkingEffort;
         this.appMode = next.appMode;
         this.permissionProfile = next.permissionProfile;
@@ -243,7 +331,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.enableToolSearch = next.enableToolSearch;
         this.importIdeMcp = next.importIdeMcp;
         this.manager.updateSettings({
-          model: next.model,
+          model: this.runtimeModel,
           thinkingEffort: next.thinkingEffort,
           appMode: next.appMode,
           permissionProfile: next.permissionProfile,
@@ -302,11 +390,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       extraWorkspaces: this.manager.extraWorkspaces,
       activeFile: activeFileInfo(),
       model: this.model,
-      models: this.models.map((m) => ({
-        id: m.id,
-        label: m.label,
-        isDefault: m.isDefault,
-      })),
+      models: this.modelOptions(),
       thinkingEffort: this.thinkingEffort,
       appMode: this.appMode,
       permissionProfile: this.permissionProfile,
@@ -326,6 +410,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       usage: this.usage,
       cosmos: this.cosmosSnapshot(),
       sessions: this.manager.listSessions(),
+      agentChanges: this.publicAgentChangeReviews().filter((review) => !review.subtaskId),
+      backgroundTasks: this.backgroundTaskSummaries(),
     });
     this.updateStatusItem();
   }
@@ -379,8 +465,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
       }
 
+      this.runtimeModel = this.initialRuntimeModel(this.model);
       this.manager.updateSettings({
-        model: this.model,
+        model: this.runtimeModel,
         thinkingEffort: this.thinkingEffort,
         appMode: this.appMode,
         permissionProfile: this.permissionProfile,
@@ -402,11 +489,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       this.post({
         type: 'modelsUpdated',
-        models: this.models.map((m) => ({
-          id: m.id,
-          label: m.label,
-          isDefault: m.isDefault,
-        })),
+        models: this.modelOptions(),
         model: this.model,
       });
 
@@ -493,13 +576,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (valid) {
           this.model = valid;
         }
+        const previousRuntimeModel = this.runtimeModel;
+        this.runtimeModel = this.initialRuntimeModel(this.model);
+        if (this.auth.phase === 'ok' && previousRuntimeModel !== this.runtimeModel) {
+          await this.manager.setModelForNextTurn(this.runtimeModel);
+        } else {
+          this.manager.updateSettings({ model: this.runtimeModel });
+        }
         this.post({
           type: 'modelsUpdated',
-          models: this.models.map((m) => ({
-            id: m.id,
-            label: m.label,
-            isDefault: m.isDefault,
-          })),
+          models: this.modelOptions(),
           model: this.model,
         });
         break;
@@ -515,8 +601,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const picked = await ensureDefaultModel(catalog);
         if (picked) {
           this.model = picked;
-          this.manager.updateSettings({ model: picked });
-          await this.manager.restart();
+          this.runtimeModel = this.initialRuntimeModel(this.model);
+          await this.manager.setModelForNextTurn(this.runtimeModel);
         }
         await this.pushInitState();
         break;
@@ -553,12 +639,81 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             this.manager.addExternalFolder(a.path);
           }
         }
-        await this.manager.sendPrompt(msg.prompt, attachments);
+        const expanded = this.expandSlashCommand(msg.prompt, attachments);
+        attachments = expanded.attachments;
+        const route = this.routeForTurn();
+        const temporaryImages = attachments
+          .filter((attachment) => this.temporaryImagePaths.has(attachment.path))
+          .map((attachment) => attachment.path);
+        this.activeParentTask = expanded.prompt;
+        try {
+          await this.manager.sendPrompt(expanded.prompt, attachments, route);
+        } finally {
+          this.activeParentTask = '';
+          for (const imagePath of temporaryImages) {
+            this.temporaryImagePaths.delete(imagePath);
+            try {
+              fs.rmSync(imagePath, { force: true });
+            } catch {
+              // A cleanup failure should not block the chat.
+            }
+          }
+        }
         break;
       }
 
+      case 'attachImage':
+        this.attachPastedImage(msg.name, msg.mimeType, msg.dataUrl);
+        break;
+
+      case 'attachGitDiff':
+        this.attachGitDiff();
+        break;
+
+      case 'attachTerminal':
+        this.attachTerminalContext();
+        break;
+
+      case 'attachPastSession':
+        await this.attachPastSession();
+        break;
+
+      case 'reviewAgentFile':
+        await this.openAgentFileDiff(msg.reviewId, msg.fileId);
+        break;
+
+      case 'keepAgentFile':
+        await this.keepAgentFile(msg.reviewId, msg.fileId);
+        break;
+
+      case 'undoAgentFile':
+        await this.undoAgentFile(msg.reviewId, msg.fileId);
+        break;
+
+      case 'undoAgentTurn':
+        await this.undoAgentTurn(msg.reviewId);
+        break;
+
       case 'cancelPrompt':
         await this.manager.cancel();
+        break;
+
+      case 'openBackgroundSubtask':
+        this.openBackgroundSubtask(msg.taskId);
+        break;
+
+      case 'cancelBackgroundSubtask':
+        await this.cancelBackgroundSubtask(msg.taskId);
+        break;
+
+      case 'removeTemporaryAttachment':
+        if (this.temporaryImagePaths.delete(msg.path)) {
+          try {
+            fs.rmSync(msg.path, { force: true });
+          } catch {
+            // A removed composer chip should not block the chat.
+          }
+        }
         break;
 
       case 'newChat':
@@ -608,13 +763,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.model = msg.model;
         await vscode.workspace
           .getConfiguration('auggieChat')
-          .update('defaultModel', msg.model, vscode.ConfigurationTarget.Global);
+          .update('defaultModel', this.model, vscode.ConfigurationTarget.Global);
         await vscode.workspace
           .getConfiguration('auggieChat')
           .update('defaultModelConfigured', true, vscode.ConfigurationTarget.Global);
-        this.manager.updateSettings({ model: msg.model });
+        this.runtimeModel = this.initialRuntimeModel(this.model);
         if (this.auth.phase === 'ok') {
-          await this.manager.restart();
+          await this.manager.setModelForNextTurn(this.runtimeModel);
+        } else {
+          this.manager.updateSettings({ model: this.runtimeModel });
         }
         await this.pushInitState();
         break;
@@ -627,6 +784,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         await this.pushInitState();
         break;
+
 
       case 'setAppMode':
         this.appMode = msg.mode;
@@ -852,9 +1010,182 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
 
       case 'permissionResponse':
-        this.manager.resolvePermission(msg.requestId, msg.optionId, msg.approved);
+        this.resolvePermission(msg.requestId, msg.optionId, msg.approved);
         break;
     }
+  }
+
+  private attachPastedImage(name: string, mimeType: string, dataUrl: string): void {
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,([a-z\d+/=]+)$/i.exec(dataUrl);
+    if (!match || dataUrl.length > 12_000_000) {
+      this.post({ type: 'notice', message: 'Paste a PNG, JPEG, WebP, or GIF image under 8 MB.' });
+      return;
+    }
+    const extension: Record<string, string> = {
+      'image/png': '.png',
+      'image/jpeg': '.jpg',
+      'image/webp': '.webp',
+      'image/gif': '.gif',
+    };
+    const imageType = match[1].toLowerCase();
+    if (!extension[imageType] || (mimeType && mimeType.toLowerCase() !== imageType)) {
+      this.post({ type: 'notice', message: 'That image format is not supported yet.' });
+      return;
+    }
+    const root = this.manager.workspaceRoot ?? this.globalStorageUri.fsPath;
+    const directory = path.join(root, '.auggie-attachments');
+    fs.mkdirSync(directory, { recursive: true });
+    const filePath = path.join(directory, `paste-${Date.now()}-${crypto.randomUUID().slice(0, 8)}${extension[imageType]}`);
+    try {
+      fs.writeFileSync(filePath, Buffer.from(match[2], 'base64'));
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not save pasted screenshot: ${message}` });
+      return;
+    }
+    this.temporaryImagePaths.add(filePath);
+    this.post({
+      type: 'attachmentAdded',
+      attachment: {
+        type: 'file',
+        label: name.replace(/[\\/:*?"<>|]/g, '').trim() || 'Screenshot',
+        path: filePath,
+      },
+    });
+  }
+
+  private attachGitDiff(): void {
+    const root = this.manager.workspaceRoot;
+    if (!root) {
+      this.post({ type: 'notice', message: 'Open a workspace to attach its current Git diff.' });
+      return;
+    }
+    try {
+      let diff = '';
+      try {
+        diff = execFileSync('git', ['diff', '--no-ext-diff', '--no-color', 'HEAD', '--'], {
+          cwd: root,
+          encoding: 'utf8',
+          maxBuffer: 2 * 1024 * 1024,
+          windowsHide: true,
+        });
+      } catch {
+        diff = execFileSync('git', ['diff', '--no-ext-diff', '--no-color'], {
+          cwd: root,
+          encoding: 'utf8',
+          maxBuffer: 2 * 1024 * 1024,
+          windowsHide: true,
+        });
+      }
+      if (!diff.trim()) {
+        this.post({ type: 'notice', message: 'There are no tracked changes to attach.' });
+        return;
+      }
+      const clipped = diff.length > 40_000 ? `${diff.slice(0, 40_000)}\n… diff shortened …` : diff;
+      this.post({
+        type: 'attachmentAdded',
+        attachment: { type: 'selection', label: 'Git diff', path: 'Git diff', content: clipped },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'notice', message: `Could not read the current Git diff: ${message}` });
+    }
+  }
+
+  private attachTerminalContext(): void {
+    const active = vscode.window.activeTerminal;
+    const latest = this.latestTerminalContext;
+    if (!latest && !active) {
+      this.post({ type: 'notice', message: 'Open a terminal and run a command first, then attach its context.' });
+      return;
+    }
+    const name = active?.name ?? latest?.name ?? 'Terminal';
+    const details = latest
+      ? [
+          `[Terminal · ${latest.name}]`,
+          latest.cwd ? `Working directory: ${latest.cwd}` : '',
+          latest.command ? `Last command: ${latest.command}` : '',
+          latest.output ? `Output:\n${latest.output}` : '(No output was captured for the last command.)',
+        ]
+          .filter(Boolean)
+          .join('\n')
+      : `[Terminal · ${name}]\nWorking directory and recent output are not available yet.`;
+    this.post({
+      type: 'attachmentAdded',
+      attachment: { type: 'selection', label: `Terminal · ${name}`, path: `Terminal: ${name}`, content: details },
+    });
+  }
+
+  private async attachPastSession(): Promise<void> {
+    const sessions = this.manager.listSessions();
+    if (!sessions.length) {
+      this.post({ type: 'notice', message: 'There are no saved sessions to attach yet.' });
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(
+      sessions.map((session) => ({ label: session.title || 'Saved chat', description: session.workspace, session })),
+      { placeHolder: 'Choose a past session to add as context' },
+    );
+    if (!picked) {
+      return;
+    }
+    try {
+      const transcript = fs.readFileSync(path.join(picked.session.storagePath, 'transcript.md'), 'utf8');
+      this.post({
+        type: 'attachmentAdded',
+        attachment: {
+          type: 'selection',
+          label: `Session · ${picked.session.title}`,
+          path: `Past session: ${picked.session.title}`,
+          content: transcript.slice(-24_000),
+        },
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'notice', message: `Could not read that session: ${message}` });
+    }
+  }
+
+  private expandSlashCommand(
+    prompt: string,
+    currentAttachments: ContextAttachment[],
+  ): { prompt: string; attachments: ContextAttachment[] } {
+    const match = /^\s*\/(explain|fix|test|doc)\b\s*([\s\S]*)$/i.exec(prompt);
+    if (!match) {
+      return { prompt, attachments: currentAttachments };
+    }
+    const command = match[1].toLowerCase();
+    const note = match[2].trim();
+    const editor = vscode.window.activeTextEditor;
+    const attachments = [...currentAttachments];
+    if (editor && !editor.selection.isEmpty) {
+      const selected = editor.document.getText(editor.selection);
+      const relative = this.manager.workspaceRoot
+        ? path.relative(this.manager.workspaceRoot, editor.document.uri.fsPath)
+        : editor.document.uri.fsPath;
+      const line = editor.selection.start.line + 1;
+      attachments.unshift({
+        type: 'selection',
+        label: 'Editor selection',
+        path: `${relative}:${line}`,
+        content: selected,
+      });
+    } else if (editor) {
+      const filePath = editor.document.uri.fsPath;
+      if (!attachments.some((attachment) => attachment.path === filePath)) {
+        attachments.unshift({ type: 'file', label: path.basename(filePath), path: filePath });
+      }
+    }
+    const instructions: Record<string, string> = {
+      explain: 'Explain the selected code or active file. Start with its purpose, then describe the important parts and any non-obvious behavior. Do not edit files.',
+      fix: 'Find and fix the issue in the selected code or active file. Inspect surrounding code, make a focused change, and explain what changed.',
+      test: 'Work out how this code is tested, run the most relevant existing test or add a focused test if needed, and report the result.',
+      doc: 'Write concise documentation for the selected code or active file. Follow the project documentation style and make only the documentation changes needed.',
+    };
+    return {
+      prompt: [instructions[command], note ? `Additional request: ${note}` : ''].filter(Boolean).join('\n\n'),
+      attachments,
+    };
   }
 
   private async pickFile(): Promise<void> {
@@ -1126,7 +1457,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private async openFile(filePath: string, line?: number): Promise<void> {
     try {
-      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(filePath));
+      const resolvedPath = path.isAbsolute(filePath)
+        ? filePath
+        : path.resolve(this.manager.workspaceRoot ?? process.cwd(), filePath);
+      const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(resolvedPath));
       const editor = await vscode.window.showTextDocument(doc, { preview: true });
       if (line && line > 0) {
         const pos = new vscode.Position(line - 1, 0);
@@ -1244,15 +1578,424 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private onManagerMessage(msg: ExtensionToWebviewMessage): void {
-    this.post(msg);
-    if (msg.type === 'turnEnd') {
-      void this.refreshUsage(true);
-      const cue = this.pendingBrowserHighlight;
-      if (cue) {
-        this.pendingBrowserHighlight = '';
-        this.post({ type: 'userEcho', text: cue });
-        void this.manager.sendPrompt(cue, []);
+    if (msg.type === 'turnStart') {
+      this.turnCreditBaseline.set(msg.turnId, this.usage.sessionCredits);
+      const snapshotDirectory = path.join(this.agentChangesDirectory, this.agentSnapshotDirectoryName(msg.turnId));
+      fs.mkdirSync(snapshotDirectory, { recursive: true });
+      this.activeAgentTurns.set(msg.turnId, { turnId: msg.turnId, snapshotDirectory, files: new Map() });
+    } else if (msg.type === 'toolCallStart') {
+      const kind = (msg.kind ?? '').toLowerCase();
+      const title = msg.title.toLowerCase().replace(/[^a-z]+/g, ' ');
+      const readOnly = /(^| )(read|search|fetch|think|list|inspect)( |$)/.test(`${kind} ${title}`);
+      if (!readOnly) {
+        const turn = this.activeAgentTurns.get(msg.turnId);
+        for (const filePath of msg.filePaths ?? (msg.filePath ? [msg.filePath] : [])) {
+          this.captureAgentFile(filePath, turn);
+        }
       }
+    }
+
+    if (msg.type === 'turnEnd') {
+      void this.finishAgentTurn(msg);
+      return;
+    }
+    this.post(msg);
+  }
+
+  private captureAgentFile(filePath: string, turn: ActiveAgentTurn | undefined): void {
+    if (!turn || !filePath) {
+      return;
+    }
+    const roots = [this.manager.workspaceRoot, ...this.manager.extraWorkspaces].filter(
+      (root): root is string => Boolean(root),
+    );
+    const absolute = path.resolve(
+      path.isAbsolute(filePath) ? filePath : path.join(this.manager.workspaceRoot ?? '', filePath),
+    );
+    const root = roots.find((candidate) => {
+      const relative = path.relative(path.resolve(candidate), absolute);
+      return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    });
+    if (!root) {
+      return;
+    }
+    const relative = path.relative(path.resolve(root), absolute);
+    if (relative.split(path.sep).some((part) => ['.git', 'node_modules'].includes(part.toLowerCase()))) {
+      return;
+    }
+    if (turn.files.has(absolute)) {
+      return;
+    }
+    try {
+      const existed = fs.existsSync(absolute);
+      if (existed && !fs.statSync(absolute).isFile()) {
+        return;
+      }
+      const openDocument = vscode.workspace.textDocuments.find(
+        (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === absolute,
+      );
+      const before = existed
+        ? openDocument?.isDirty
+          ? Buffer.from(openDocument.getText(), 'utf8')
+          : fs.readFileSync(absolute)
+        : null;
+      turn.files.set(absolute, {
+        path: absolute,
+        beforeExisted: existed,
+        before,
+        editorBefore: openDocument?.getText(),
+      });
+    } catch {
+      // A file that cannot be read safely cannot receive a review checkpoint.
+    }
+  }
+
+  private async finishAgentTurn(
+    msg: Extract<ExtensionToWebviewMessage, { type: 'turnEnd' }>,
+    backgroundTask?: BackgroundSubtaskRecord,
+  ): Promise<void> {
+    const turn = this.activeAgentTurns.get(msg.turnId);
+    if (!turn) {
+      if (!backgroundTask) this.post(msg);
+      return;
+    }
+    this.activeAgentTurns.delete(msg.turnId);
+    const changes: StoredAgentFileChange[] = [];
+    for (const tracked of turn.files.values()) {
+      try {
+        const afterExisted = fs.existsSync(tracked.path);
+        if (afterExisted && !fs.statSync(tracked.path).isFile()) {
+          continue;
+        }
+        const openDocument = vscode.workspace.textDocuments.find(
+          (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === tracked.path,
+        );
+        const diskAfter = afterExisted ? fs.readFileSync(tracked.path) : null;
+        const editorAfter = openDocument?.getText();
+        const after =
+          editorAfter !== undefined && editorAfter !== tracked.editorBefore
+            ? Buffer.from(editorAfter, 'utf8')
+            : diskAfter;
+        const before = tracked.before;
+        const unchanged =
+          tracked.beforeExisted === afterExisted &&
+          ((!before && !after) || Boolean(before && after && before.equals(after)));
+        if (unchanged) {
+          continue;
+        }
+
+        const id = crypto.randomUUID();
+        const beforeSnapshot = path.join(turn.snapshotDirectory, `${id}.before`);
+        const afterSnapshot = path.join(turn.snapshotDirectory, `${id}.after`);
+        fs.writeFileSync(beforeSnapshot, before ?? Buffer.alloc(0));
+        fs.writeFileSync(afterSnapshot, after ?? Buffer.alloc(0));
+        const kind = !tracked.beforeExisted ? 'added' : !afterExisted ? 'deleted' : 'modified';
+        const change: StoredAgentFileChange = {
+          id,
+          path: tracked.path,
+          label: path.basename(tracked.path),
+          kind,
+          status: 'pending',
+          beforeExisted: tracked.beforeExisted,
+          afterExisted,
+          beforeSnapshot,
+          afterSnapshot,
+        };
+        try {
+          await this.applyAgentFileState(change, false, tracked.editorBefore);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const notice = `The change to ${change.label} could not be staged cleanly. Its review checkpoint is still available; inspect the file before continuing. ${message}`;
+          if (backgroundTask) this.appendBackgroundTaskLog(backgroundTask, notice);
+          else this.post({ type: 'notice', message: notice });
+        }
+        changes.push(change);
+      } catch (err) {
+        try {
+          if (tracked.beforeExisted && tracked.before) {
+            fs.mkdirSync(path.dirname(tracked.path), { recursive: true });
+            fs.writeFileSync(tracked.path, tracked.before);
+          } else {
+            fs.rmSync(tracked.path, { force: true });
+          }
+        } catch {
+          // Report the failed checkpoint below even if recovery also fails.
+        }
+        const message = err instanceof Error ? err.message : String(err);
+        const errorMessage = `Could not prepare ${path.basename(tracked.path)} for review. Auggie attempted to restore its original contents. Check the file before continuing. ${message}`;
+        if (backgroundTask) {
+          backgroundTask.error = errorMessage;
+          this.appendBackgroundTaskLog(backgroundTask, errorMessage);
+        } else {
+          this.post({ type: 'error', message: errorMessage });
+        }
+      }
+    }
+
+    if (changes.length) {
+      const review: StoredAgentChangeReview = {
+        id: `${msg.turnId}-${crypto.randomUUID().slice(0, 8)}`,
+        turnId: msg.turnId,
+        files: changes,
+        snapshotDirectory: turn.snapshotDirectory,
+        subtaskId: backgroundTask?.summary.id,
+        subtaskTitle: backgroundTask?.summary.title,
+      };
+      if (backgroundTask) backgroundTask.review = this.publicAgentChangeReview(review);
+      this.agentChangeReviews.unshift(review);
+      const expiredReviews = this.agentChangeReviews.splice(12);
+      for (const expired of expiredReviews) {
+        this.removeAgentChangeSnapshotDirectory(expired.turnId, expired.snapshotDirectory);
+      }
+      this.persistAgentChangeReviews();
+      if (backgroundTask) {
+        backgroundTask.panel?.webview.postMessage({
+          type: 'review',
+          review: this.publicAgentChangeReview(review),
+        });
+      } else {
+        this.post({ type: 'agentChangesReady', review: this.publicAgentChangeReview(review) });
+      }
+    } else {
+      try {
+        fs.rmSync(turn.snapshotDirectory, { recursive: true, force: true });
+      } catch {
+        // Empty checkpoint cleanup is best effort.
+      }
+    }
+
+    if (!backgroundTask) this.post(msg);
+    else this.postBackgroundTaskSnapshot(backgroundTask);
+    if (backgroundTask) return;
+    const creditBaseline = this.turnCreditBaseline.get(msg.turnId) ?? null;
+    this.turnCreditBaseline.delete(msg.turnId);
+    void this.refreshUsage(true).then(() => {
+      const sessionCredits = this.usage.sessionCredits;
+      const creditDelta = creditBaseline !== null && sessionCredits !== null
+        ? Math.max(0, sessionCredits - creditBaseline)
+        : null;
+      this.post({
+        type: 'turnUsageUpdated',
+        turnId: msg.turnId,
+        creditDelta,
+        sessionCredits,
+        unit: this.usage.sessionUnit,
+      });
+    });
+    const cue = this.pendingBrowserHighlight;
+    if (cue) {
+      this.pendingBrowserHighlight = '';
+      this.post({ type: 'userEcho', text: cue });
+      const route = this.routeForTurn(cue, []);
+      if (route) {
+        setTimeout(() => void this.manager.sendPrompt(cue, [], route), 0);
+      }
+    }
+  }
+
+  private async applyAgentFileState(
+    change: StoredAgentFileChange,
+    useAfter: boolean,
+    editorText?: string,
+  ): Promise<void> {
+    const roots = [this.manager.workspaceRoot, ...this.manager.extraWorkspaces].filter(
+      (root): root is string => Boolean(root),
+    );
+    const absolute = path.resolve(change.path);
+    const belongsToWorkspace = roots.some((candidate) => {
+      const relative = path.relative(path.resolve(candidate), absolute);
+      return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+    });
+    if (!belongsToWorkspace) {
+      throw new Error(`“${change.label}” is outside the current workspace. Reopen its original workspace to review it.`);
+    }
+
+    const currentBytes = fs.readFileSync(useAfter ? change.afterSnapshot : change.beforeSnapshot);
+    const exists = useAfter ? change.afterExisted : change.beforeExisted;
+    if (exists) {
+      fs.mkdirSync(path.dirname(change.path), { recursive: true });
+      fs.writeFileSync(change.path, currentBytes);
+    } else {
+      fs.rmSync(change.path, { force: true });
+    }
+
+    const openDocument = vscode.workspace.textDocuments.find(
+      (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === path.resolve(change.path),
+    );
+    if (openDocument) {
+      const nextText = exists
+        ? useAfter
+          ? currentBytes.toString('utf8')
+          : editorText ?? currentBytes.toString('utf8')
+        : '';
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        openDocument.uri,
+        new vscode.Range(openDocument.positionAt(0), openDocument.positionAt(openDocument.getText().length)),
+        nextText,
+      );
+      await vscode.workspace.applyEdit(edit);
+      if (!exists || useAfter || !editorText || editorText === currentBytes.toString('utf8')) {
+        await openDocument.save();
+        if (!exists) {
+          // Saving a deleted file updates the open editor to an empty, clean buffer.
+          // Remove the path again so Keep/Undo still honors the selected file state.
+          fs.rmSync(change.path, { force: true });
+        }
+      }
+    }
+  }
+
+  private publicAgentChangeReview(review: StoredAgentChangeReview): AgentChangeReview {
+    return {
+      id: review.id,
+      turnId: review.turnId,
+      ...(review.subtaskId ? { subtaskId: review.subtaskId, subtaskTitle: review.subtaskTitle } : {}),
+      files: review.files.map(({ id, path: filePath, label, kind, status }) => ({
+        id,
+        path: filePath,
+        label,
+        kind,
+        status,
+      })),
+    };
+  }
+
+  private publicAgentChangeReviews(): AgentChangeReview[] {
+    return this.agentChangeReviews.map((review) => this.publicAgentChangeReview(review));
+  }
+
+  private loadAgentChangeReviews(): void {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(this.agentChangesIndexPath, 'utf8')) as StoredAgentChangeReview[];
+      this.agentChangeReviews = Array.isArray(parsed)
+        ? parsed.filter((review) => typeof review.id === 'string' && Array.isArray(review.files)).slice(0, 12)
+        : [];
+    } catch {
+      this.agentChangeReviews = [];
+    }
+    this.cleanupAgentChangeSnapshotDirectories();
+  }
+
+  private agentSnapshotDirectoryName(turnId: string): string {
+    return turnId.replace(/[^a-z0-9_-]/gi, '_').slice(0, 120) || 'unknown-turn';
+  }
+
+  private removeAgentChangeSnapshotDirectory(turnId: string, snapshotDirectory?: string): void {
+    const directoryName = this.agentSnapshotDirectoryName(turnId);
+    try {
+      fs.rmSync(snapshotDirectory ?? path.join(this.agentChangesDirectory, directoryName), { recursive: true, force: true });
+    } catch {
+      // Snapshot cleanup must not block chat startup or review actions.
+    }
+  }
+
+  private cleanupAgentChangeSnapshotDirectories(): void {
+    const retained = new Set(this.agentChangeReviews.map((review) =>
+      review.snapshotDirectory ? path.basename(review.snapshotDirectory) : this.agentSnapshotDirectoryName(review.turnId),
+    ));
+    try {
+      for (const entry of fs.readdirSync(this.agentChangesDirectory, { withFileTypes: true })) {
+        if (!entry.isDirectory() || retained.has(entry.name) || !/^[a-z0-9_-]+$/i.test(entry.name)) {
+          continue;
+        }
+        fs.rmSync(path.join(this.agentChangesDirectory, entry.name), { recursive: true, force: true });
+      }
+    } catch {
+      // Stale checkpoints can be cleaned up the next time the extension starts.
+    }
+  }
+
+  private persistAgentChangeReviews(): void {
+    try {
+      const tempPath = `${this.agentChangesIndexPath}.tmp`;
+      fs.writeFileSync(tempPath, JSON.stringify(this.agentChangeReviews, null, 2), 'utf8');
+      fs.renameSync(tempPath, this.agentChangesIndexPath);
+    } catch {
+      // The file changes remain usable this session if persistence is unavailable.
+    }
+  }
+
+  private findAgentChangeFile(
+    reviewId: string,
+    fileId: string,
+  ): { review: StoredAgentChangeReview; file: StoredAgentFileChange } | undefined {
+    const review = this.agentChangeReviews.find((item) => item.id === reviewId);
+    const file = review?.files.find((item) => item.id === fileId);
+    if (!review || !file) {
+      return undefined;
+    }
+    return { review, file };
+  }
+
+  private async openAgentFileDiff(reviewId: string, fileId: string): Promise<void> {
+    const found = this.findAgentChangeFile(reviewId, fileId);
+    if (!found) {
+      return;
+    }
+    try {
+      await vscode.commands.executeCommand(
+        'vscode.diff',
+        vscode.Uri.file(found.file.beforeSnapshot),
+        vscode.Uri.file(found.file.afterSnapshot),
+        `Auggie review · ${found.file.label}`,
+      );
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not open the file review: ${message}` });
+    }
+  }
+
+  private async keepAgentFile(reviewId: string, fileId: string): Promise<void> {
+    const found = this.findAgentChangeFile(reviewId, fileId);
+    if (!found || found.file.status !== 'pending') {
+      return;
+    }
+    try {
+      await this.applyAgentFileState(found.file, true);
+      found.file.status = 'kept';
+      this.persistAgentChangeReviews();
+      this.post({ type: 'agentChangeStatus', reviewId, fileId, status: 'kept' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not keep ${found.file.label}: ${message}` });
+    }
+  }
+
+  private async undoAgentFile(reviewId: string, fileId: string): Promise<void> {
+    const found = this.findAgentChangeFile(reviewId, fileId);
+    if (!found || found.file.status === 'reverted') {
+      return;
+    }
+    try {
+      await this.applyAgentFileState(found.file, false);
+      found.file.status = 'reverted';
+      this.persistAgentChangeReviews();
+      this.post({ type: 'agentChangeStatus', reviewId, fileId, status: 'reverted' });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not undo ${found.file.label}: ${message}` });
+    }
+  }
+
+  private async undoAgentTurn(reviewId: string): Promise<void> {
+    const review = this.agentChangeReviews.find((item) => item.id === reviewId);
+    if (!review) {
+      return;
+    }
+    try {
+      for (const file of review.files) {
+        if (file.status === 'reverted') {
+          continue;
+        }
+        await this.applyAgentFileState(file, false);
+        file.status = 'reverted';
+        this.post({ type: 'agentChangeStatus', reviewId, fileId: file.id, status: 'reverted' });
+      }
+      this.persistAgentChangeReviews();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message: `Could not restore this turn: ${message}` });
     }
   }
 
@@ -1260,6 +2003,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.usageInFlight) {
       this.usagePending = true;
       this.pendingAssign = this.pendingAssign || assignToCurrentChat;
+      await new Promise<void>((resolve) => this.usageWaiters.push(resolve));
       return;
     }
     this.usageInFlight = true;
@@ -1282,7 +2026,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const assign = this.pendingAssign;
         this.usagePending = false;
         this.pendingAssign = false;
-        void this.refreshUsage(assign);
+        await this.refreshUsage(assign);
+      }
+      const waiters = this.usageWaiters.splice(0);
+      for (const resolve of waiters) {
+        resolve();
       }
     }
   }
@@ -1293,6 +2041,328 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private projectLabel(): string {
     return this.projects.find((item) => item.id === this.cosmosProjectId)?.name ?? '';
+  }
+
+  private modelOptions(): ModelOption[] {
+    return this.models.map((model) => ({ ...model }));
+  }
+
+  private initialRuntimeModel(selection = this.model): ModelId {
+    return selection;
+  }
+
+  private routeForTurn(): TurnModelRoute {
+    const model = this.models.find((candidate) => candidate.id === this.model);
+    this.runtimeModel = this.model;
+    return routeForFixedModel(model, this.model);
+  }
+
+  private routeForSubtask(): TurnModelRoute {
+    return routeForFixedModel(
+      this.models.find((candidate) => candidate.id === this.model),
+      this.model,
+    );
+  }
+
+  private syncBackgroundSubtaskHooks(): void {
+    if (this.cloudMode || this.surface !== 'local') {
+      this.manager.setBackgroundSubtaskHooks();
+      return;
+    }
+    this.manager.setBackgroundSubtaskHooks({
+      spawn: (title, task) => this.startBackgroundSubtask(title, task),
+      status: (taskId) => this.backgroundSubtaskStatus(taskId),
+    });
+  }
+
+  private backgroundTaskSummaries(): BackgroundSubtaskSummary[] {
+    return [...this.backgroundSubtasks.values()]
+      .map((record) => ({ ...record.summary }))
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  private updateBackgroundTasks(): void {
+    this.post({ type: 'backgroundTasksUpdated', tasks: this.backgroundTaskSummaries() });
+  }
+
+  private backgroundSubtaskStatus(taskId: string): string {
+    const record = this.backgroundSubtasks.get(taskId);
+    if (!record) return JSON.stringify({ ok: false, message: 'Background task was not found.' });
+    return JSON.stringify({
+      ok: true,
+      task: record.summary,
+      latestOutput: record.answer.slice(-4000),
+      error: record.error,
+    });
+  }
+
+  private async startBackgroundSubtask(title: string, task: string): Promise<string> {
+    if (this.cloudMode || this.surface !== 'local') {
+      return JSON.stringify({ ok: false, message: 'Background local tasks are available only on the Local surface.' });
+    }
+    const running = [...this.backgroundSubtasks.values()].filter(
+      (record) => record.summary.state === 'starting' || record.summary.state === 'running',
+    ).length;
+    if (running >= 3) {
+      return JSON.stringify({ ok: false, message: 'Three background tasks are already running. Wait for one or stop it before starting another.' });
+    }
+    const route = this.routeForSubtask();
+
+    const id = `task-${Date.now()}-${crypto.randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+    const cfg = getConfig();
+    const backgroundRoot = path.join(this.globalStorageUri.fsPath, 'background-subtasks');
+    const manager = new AuggieManager((msg) => this.onBackgroundSubtaskMessage(id, msg), {
+      model: route.modelId,
+      thinkingEffort: this.thinkingEffort,
+      appMode: this.appMode,
+      permissionProfile: this.permissionProfile,
+      sandboxTerminal: this.sandboxTerminal,
+      sharedBrowser: false,
+      cloudMode: false,
+      cosmosAgentId: '',
+      cosmosFolder: '',
+      cosmosEnvironmentId: '',
+      cosmosEnvironmentLabel: '',
+      cosmosProjectName: '',
+      cosmosPrivate: true,
+      enableToolSearch: this.enableToolSearch,
+      importIdeMcp: this.importIdeMcp,
+      auggiePath: cfg.auggiePath,
+      apiUrl: cfg.apiUrl || undefined,
+      mcpConfigPath: this.mcpConfigPath,
+      gitRulePath: this.gitRulePath,
+      sessionStorageRoot: backgroundRoot,
+    });
+    for (const folder of this.manager.extraWorkspaces) manager.addExternalFolder(folder);
+
+    const record: BackgroundSubtaskRecord = {
+      summary: {
+        id,
+        title: title.trim().slice(0, 80) || 'Background task',
+        modelLabel: route.modelLabel,
+        provider: route.provider,
+        state: 'starting',
+        stage: 'Starting local session',
+        startedAt: now,
+        updatedAt: now,
+      },
+      manager,
+      answer: '',
+      logs: [],
+    };
+    this.backgroundSubtasks.set(id, record);
+    this.appendBackgroundTaskLog(record, `Starting ${route.modelLabel} · ${route.provider}`);
+    this.updateBackgroundTasks();
+
+    const prompt = [
+      '[Background subtask]',
+      this.activeParentTask ? `Parent request:\n${this.activeParentTask.slice(0, 3000)}` : '',
+      `Assigned work:\n${task.trim()}`,
+      'Work only on the assigned scope. This workspace is shared with the main agent and other background workers, so inspect the latest file contents before editing and avoid overlapping files. Do not commit, push, or change unrelated files. Follow the configured approval prompts. Report what you changed and any remaining concern when finished.',
+    ].filter(Boolean).join('\n\n');
+
+    void manager.sendPrompt(prompt, [], route).then(async () => {
+      await record.finishPromise;
+      record.summary.state = record.cancelRequested
+        ? 'cancelled'
+        : record.error
+          ? 'failed'
+          : 'completed';
+      record.summary.stage = record.summary.state === 'completed'
+        ? record.review?.files.some((file) => file.status === 'pending')
+          ? 'Complete · changes ready to review'
+          : 'Complete'
+        : record.summary.state === 'cancelled'
+          ? 'Stopped'
+          : 'Failed';
+      record.summary.summary = record.error || record.answer.trim().slice(-600) || record.summary.stage;
+      record.summary.updatedAt = Date.now();
+      this.appendBackgroundTaskLog(record, record.summary.stage);
+      this.postBackgroundTaskSnapshot(record);
+      this.updateBackgroundTasks();
+      manager.dispose();
+    }).catch((error: unknown) => {
+      record.error = error instanceof Error ? error.message : String(error);
+      record.summary.state = record.cancelRequested ? 'cancelled' : 'failed';
+      record.summary.stage = record.cancelRequested ? 'Stopped' : 'Failed';
+      record.summary.summary = record.error;
+      record.summary.updatedAt = Date.now();
+      this.appendBackgroundTaskLog(record, record.error ?? 'Background task failed');
+      this.postBackgroundTaskSnapshot(record);
+      this.updateBackgroundTasks();
+      manager.dispose();
+    });
+
+    return JSON.stringify({
+      ok: true,
+      id,
+      title: record.summary.title,
+      model: route.modelLabel,
+      message: 'Started in a separate local session. Continue independent work without waiting; the user can open or stop it from Background tasks.',
+    });
+  }
+
+  private appendBackgroundTaskLog(record: BackgroundSubtaskRecord, text: string): void {
+    const line = text.trim();
+    if (!line) return;
+    record.logs.push(line);
+    if (record.logs.length > 120) record.logs.splice(0, record.logs.length - 120);
+    record.summary.updatedAt = Date.now();
+    record.panel?.webview.postMessage({ type: 'log', text: line });
+  }
+
+  private onBackgroundSubtaskMessage(taskId: string, msg: ExtensionToWebviewMessage): void {
+    const record = this.backgroundSubtasks.get(taskId);
+    if (!record) return;
+    if (msg.type === 'turnStart') {
+      const snapshotDirectory = path.join(
+        this.agentChangesDirectory,
+        this.agentSnapshotDirectoryName(msg.turnId),
+      );
+      fs.mkdirSync(snapshotDirectory, { recursive: true });
+      this.activeAgentTurns.set(msg.turnId, {
+        turnId: msg.turnId,
+        snapshotDirectory,
+        files: new Map(),
+        subtaskId: taskId,
+      });
+      record.summary.state = 'running';
+      record.summary.stage = `Working · ${msg.modelLabel}`;
+      this.appendBackgroundTaskLog(record, `Working with ${msg.modelLabel}`);
+      this.updateBackgroundTasks();
+      this.postBackgroundTaskSnapshot(record);
+      return;
+    }
+    if (msg.type === 'textChunk') {
+      record.answer = (record.answer + msg.text).slice(-40_000);
+      record.panel?.webview.postMessage({ type: 'chunk', text: msg.text });
+      return;
+    }
+    if (msg.type === 'thoughtChunk') return;
+    if (msg.type === 'permissionRequest') {
+      this.post({ ...msg, requestId: `${taskId}::${msg.requestId}` });
+      this.appendBackgroundTaskLog(record, 'Waiting for approval in the main chat');
+      return;
+    }
+    if (msg.type === 'toolCallStart') {
+      const turn = this.activeAgentTurns.get(msg.turnId);
+      const kind = (msg.kind ?? '').toLowerCase();
+      const title = msg.title.toLowerCase().replace(/[^a-z]+/g, ' ');
+      const readOnly = /(^| )(read|search|fetch|think|list|inspect)( |$)/.test(`${kind} ${title}`);
+      if (!readOnly && turn) {
+        for (const filePath of msg.filePaths ?? (msg.filePath ? [msg.filePath] : [])) {
+          this.captureAgentFile(filePath, turn);
+        }
+      }
+      this.appendBackgroundTaskLog(record, msg.title);
+      return;
+    }
+    if (msg.type === 'toolCallEnd') {
+      this.appendBackgroundTaskLog(record, `${msg.status === 'success' ? 'Finished' : 'Failed'} · ${msg.title}`);
+      return;
+    }
+    if (msg.type === 'clientStatus') {
+      record.summary.stage = msg.message ?? (msg.ready ? 'Working' : 'Starting');
+      record.summary.state = msg.ready ? 'running' : record.summary.state;
+      this.updateBackgroundTasks();
+      record.panel?.webview.postMessage({ type: 'status', task: record.summary });
+      return;
+    }
+    if (msg.type === 'error') {
+      record.error = msg.message;
+      this.appendBackgroundTaskLog(record, msg.message);
+      return;
+    }
+    if (msg.type === 'turnEnd') {
+      record.finishPromise = this.finishAgentTurn(msg, record);
+    }
+  }
+
+  private resolvePermission(requestId: string, optionId?: string, approved = false): void {
+    const separator = requestId.indexOf('::');
+    if (separator > 0) {
+      const taskId = requestId.slice(0, separator);
+      const originalRequestId = requestId.slice(separator + 2);
+      this.backgroundSubtasks.get(taskId)?.manager.resolvePermission(originalRequestId, optionId, approved);
+      return;
+    }
+    this.manager.resolvePermission(requestId, optionId, approved);
+  }
+
+  private async cancelBackgroundSubtask(taskId: string): Promise<void> {
+    const record = this.backgroundSubtasks.get(taskId);
+    if (!record || !['starting', 'running'].includes(record.summary.state)) return;
+    record.cancelRequested = true;
+    record.summary.stage = 'Stopping';
+    record.summary.updatedAt = Date.now();
+    this.appendBackgroundTaskLog(record, 'Stop requested');
+    this.updateBackgroundTasks();
+    await record.manager.cancel();
+  }
+
+  private openBackgroundSubtask(taskId: string): void {
+    const record = this.backgroundSubtasks.get(taskId);
+    if (!record) return;
+    if (record.panel) {
+      record.panel.reveal(vscode.ViewColumn.Beside);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      'auggieChat.backgroundTask',
+      `Auggie · ${record.summary.title}`,
+      vscode.ViewColumn.Beside,
+      { enableScripts: true, retainContextWhenHidden: true },
+    );
+    record.panel = panel;
+    panel.webview.html = this.getBackgroundTaskHtml(panel.webview, taskId);
+    const subscription = panel.webview.onDidReceiveMessage((message: {
+      type?: string;
+      taskId?: string;
+      reviewId?: string;
+      fileId?: string;
+    }) => {
+      if (message.type === 'ready') {
+        this.postBackgroundTaskSnapshot(record);
+      } else if (message.type === 'stop') {
+        void this.cancelBackgroundSubtask(taskId);
+      } else if (message.type === 'openDiff' && message.reviewId && message.fileId) {
+        void this.openAgentFileDiff(message.reviewId, message.fileId);
+      } else if (message.type === 'keepFile' && message.reviewId && message.fileId) {
+        void this.keepAgentFile(message.reviewId, message.fileId).then(() => this.postBackgroundTaskSnapshot(record));
+      } else if (message.type === 'undoFile' && message.reviewId && message.fileId) {
+        void this.undoAgentFile(message.reviewId, message.fileId).then(() => this.postBackgroundTaskSnapshot(record));
+      } else if (message.type === 'undoTurn' && message.reviewId) {
+        void this.undoAgentTurn(message.reviewId).then(() => this.postBackgroundTaskSnapshot(record));
+      }
+    });
+    panel.onDidDispose(() => {
+      subscription.dispose();
+      record.panel = undefined;
+    });
+  }
+
+  private postBackgroundTaskSnapshot(record: BackgroundSubtaskRecord): void {
+    record.panel?.webview.postMessage({
+      type: 'snapshot',
+      task: record.summary,
+      answer: record.answer,
+      logs: record.logs,
+      review: record.review,
+    });
+  }
+
+  private getBackgroundTaskHtml(webview: vscode.Webview, taskId: string): string {
+    const nonce = getNonce();
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'nonce-${nonce}'"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Background task</title><style>
+      body{font-family:var(--vscode-font-family);font-size:var(--vscode-font-size);color:var(--vscode-foreground);background:var(--vscode-editor-background);padding:20px;line-height:1.5}main{max-width:900px;margin:0 auto}h1{font-size:20px;margin:0 0 5px}#meta,#stage{color:var(--vscode-descriptionForeground);margin:4px 0}#stop{margin:14px 0;padding:6px 12px;color:var(--vscode-button-foreground);background:var(--vscode-button-background);border:0;border-radius:5px;cursor:pointer}#response{white-space:pre-wrap;overflow-wrap:anywhere;padding:14px;border:1px solid var(--vscode-panel-border);border-radius:8px;min-height:120px}#activity{margin:12px 0;color:var(--vscode-descriptionForeground);font-size:12px}#review{margin:16px 0}.file{display:flex;gap:8px;align-items:center;padding:8px;border-bottom:1px solid var(--vscode-panel-border)}.file span{flex:1}.file button,.review-actions button{background:var(--vscode-button-secondaryBackground);color:var(--vscode-button-secondaryForeground);border:0;border-radius:4px;padding:5px 8px;cursor:pointer}.review-actions{display:flex;gap:6px;margin:8px 0}
+      </style></head><body><main><h1 id="title">Background task</h1><div id="meta"></div><div id="stage"></div><button id="stop">Stop task</button><section id="review"></section><div id="activity"></div><pre id="response"></pre></main><script nonce="${nonce}">
+      const vscode=acquireVsCodeApi();const taskId=${JSON.stringify(taskId)};const title=document.getElementById('title'),meta=document.getElementById('meta'),stage=document.getElementById('stage'),stop=document.getElementById('stop'),activity=document.getElementById('activity'),response=document.getElementById('response'),review=document.getElementById('review');
+      function setTask(task){title.textContent=task.title;meta.textContent=task.modelLabel+' · '+task.provider+' · '+task.state;stage.textContent=task.stage;stop.hidden=!['starting','running'].includes(task.state);}
+      function setReview(item){review.replaceChildren();if(!item||!item.files||!item.files.length)return;const heading=document.createElement('h2');heading.textContent='File changes · review before keeping';review.appendChild(heading);for(const file of item.files){const row=document.createElement('div');row.className='file';const label=document.createElement('span');label.textContent=file.label+' · '+file.kind+' · '+file.status;row.appendChild(label);for(const [text,type] of [['Review','openDiff'],['Keep','keepFile'],['Undo','undoFile']]){const button=document.createElement('button');button.textContent=text;button.disabled=file.status!=='pending';button.addEventListener('click',()=>vscode.postMessage({type,taskId,reviewId:item.id,fileId:file.id}));row.appendChild(button)}review.appendChild(row)}const actions=document.createElement('div');actions.className='review-actions';const undo=document.createElement('button');undo.textContent='Undo entire task turn';undo.addEventListener('click',()=>vscode.postMessage({type:'undoTurn',taskId,reviewId:item.id}));actions.appendChild(undo);review.appendChild(actions)}
+      window.addEventListener('message',event=>{const message=event.data;if(message.type==='snapshot'){setTask(message.task);activity.textContent=(message.logs||[]).join('\\n');response.textContent=message.answer||'';setReview(message.review)}else if(message.type==='status'){setTask(message.task)}else if(message.type==='log'){activity.textContent+=(activity.textContent?'\\n':'')+message.text}else if(message.type==='chunk'){response.textContent+=message.text}});
+      stop.addEventListener('click',()=>vscode.postMessage({type:'stop',taskId}));vscode.postMessage({type:'ready',taskId});
+      </script></body></html>`;
   }
 
   private chosenExpert(): CosmosExpert | undefined {
@@ -1336,6 +2406,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       cosmosProjectName: this.projectLabel(),
       cosmosPrivate: this.cosmosPrivate,
     });
+    this.syncBackgroundSubtaskHooks();
   }
 
   private saveChatConfig(key: string, value: unknown): Thenable<void> {
@@ -1377,9 +2448,48 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   async showStatus(): Promise<void> {
-    await vscode.commands.executeCommand('auggieChat.statusView.focus');
     this.updateStatusItem();
-    this.post({ type: 'showStatusCard' });
+    const context = this.manager.contextUsage;
+    const creditValue = this.usage.sessionCredits == null
+      ? 'Not available yet'
+      : `${this.usage.sessionCredits.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${this.usage.sessionUnit}`;
+    const items: Array<{ label: string; description: string; action?: 'settings' | 'cosmos' | 'transfer' }> = [
+      {
+        label: `$(sparkle) This chat · ${creditValue}`,
+        description: this.usage.sessionTitle || 'Credit usage for the current chat',
+      },
+      {
+        label: `$(database) Context · ${Math.round(context.percent)}%`,
+        description: `${context.used.toLocaleString()} of ${context.size.toLocaleString()} tokens`,
+      },
+      {
+        label: `$(history) ${this.manager.listSessions().length} saved sessions`,
+        description: 'Open the Auggie chat history from the sidebar',
+      },
+      { label: '$(settings-gear) Open Auggie settings', description: 'Models, permissions, and workspace options', action: 'settings' },
+      { label: '$(globe) Open Cosmos', description: 'Open the Augment Cosmos workspace', action: 'cosmos' },
+      {
+        label: this.surface === 'cosmos' ? '$(cloud-download) Bring this chat to local' : '$(cloud-upload) Push this chat to Cosmos',
+        description: 'Move this session between local and cloud surfaces',
+        action: 'transfer',
+      },
+    ];
+    const selected = await vscode.window.showQuickPick(items, {
+      title: 'Auggie',
+      placeHolder: 'Usage, context, and quick actions',
+      matchOnDescription: true,
+    });
+    if (selected?.action === 'settings') {
+      this.openControlPanel();
+    } else if (selected?.action === 'cosmos') {
+      await this.openCosmos();
+    } else if (selected?.action === 'transfer') {
+      if (this.surface === 'cosmos') {
+        await this.bringChatToLocal();
+      } else {
+        await this.pushChatToCosmos();
+      }
+    }
   }
 
   async pushToCosmosCommand(): Promise<void> {
@@ -1428,22 +2538,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (!name?.trim()) {
       return;
     }
-    this.post({ type: 'notice', message: `Creating environment ${name.trim()}…` });
-    const created = await createCosmosEnvironment({
-      auggiePath: getConfig().auggiePath,
-      name,
-    });
-    await this.refreshCosmos();
-    const match = this.environments.find(
-      (item) => item.name.toLowerCase() === created.name.toLowerCase(),
+    const displayName = name.trim();
+    this.post({ type: 'notice', message: `Creating environment ${displayName}…` });
+    let refreshError = '';
+    const created = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Creating Cosmos environment “${displayName}”`,
+        cancellable: false,
+      },
+      async (progress) => {
+        progress.report({ message: 'Applying the environment in Cosmos…' });
+        const result = await createCosmosEnvironment({
+          auggiePath: getConfig().auggiePath,
+          name: displayName,
+        });
+        if (!result.success) {
+          return result;
+        }
+
+        progress.report({ message: 'Refreshing environments…' });
+        try {
+          this.environments = await listCosmosEnvironments({
+            auggiePath: getConfig().auggiePath,
+            personalOnly: this.cosmosPrivate,
+          });
+          const match = this.environments.find(
+            (item) => item.name.toLowerCase() === result.name.toLowerCase(),
+          );
+          if (match) {
+            this.cosmosEnvironmentId = match.id;
+            await this.saveChatConfig('cosmosEnvironmentId', match.id);
+            this.syncRuntime();
+          }
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          refreshError = `Created the environment, but could not refresh the list (${message}).`;
+        }
+        return result;
+      },
     );
-    if (match) {
-      this.cosmosEnvironmentId = match.id;
-      await this.saveChatConfig('cosmosEnvironmentId', match.id);
-      this.syncRuntime();
+    if (refreshError) {
+      this.cosmosStatus = refreshError;
+    } else if (created.success) {
+      const expert = this.chosenExpert();
+      this.cosmosStatus = expert
+        ? `${expert.name} · ${this.environmentLabel() || 'account default environment'} · ${this.projectLabel() || 'no file location'}.`
+        : 'No Cosmos expert is available for this account yet.';
+    } else {
+      this.cosmosStatus = created.detail;
     }
-    this.cosmosStatus = created.detail;
-    this.post({ type: 'notice', message: created.detail });
+    this.post({ type: 'notice', message: refreshError || created.detail });
     await this.pushInitState();
   }
 
@@ -1457,21 +2602,59 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (!name?.trim()) {
       return;
     }
-    const created = await createCosmosProject({
-      auggiePath: getConfig().auggiePath,
-      name,
-    });
-    await this.refreshCosmos();
-    const match =
-      this.projects.find((item) => item.id === created.id) ??
-      this.projects.find((item) => item.name.toLowerCase() === created.name.toLowerCase());
-    if (match) {
-      this.cosmosProjectId = match.id;
-      await this.saveChatConfig('cosmosProjectId', match.id);
-      this.syncRuntime();
+    const displayName = name.trim();
+    let refreshError = '';
+    const created = await vscode.window.withProgress(
+      {
+        location: vscode.ProgressLocation.Notification,
+        title: `Creating Cosmos file location “${displayName}”`,
+        cancellable: false,
+      },
+      async (progress) => {
+        progress.report({ message: 'Creating the file location…' });
+        const result = await createCosmosProject({
+          auggiePath: getConfig().auggiePath,
+          name: displayName,
+        });
+        if (!result.success) {
+          return result;
+        }
+
+        let match: CosmosProject | undefined;
+        if (result.id) {
+          match = { id: result.id, name: result.name };
+          this.projects = [match, ...this.projects.filter((item) => item.id !== match?.id)];
+        } else {
+          progress.report({ message: 'Refreshing file locations…' });
+          try {
+            this.projects = await listCosmosProjects(getConfig().auggiePath);
+            match = this.projects.find(
+              (item) => item.name.toLowerCase() === result.name.toLowerCase(),
+            );
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            refreshError = `Created the file location, but could not refresh the list (${message}).`;
+          }
+        }
+        if (match) {
+          this.cosmosProjectId = match.id;
+          await this.saveChatConfig('cosmosProjectId', match.id);
+          this.syncRuntime();
+        }
+        return result;
+      },
+    );
+    if (refreshError) {
+      this.cosmosStatus = refreshError;
+    } else if (created.success) {
+      const expert = this.chosenExpert();
+      this.cosmosStatus = expert
+        ? `${expert.name} · ${this.environmentLabel() || 'account default environment'} · ${this.projectLabel() || 'no file location'}.`
+        : 'No Cosmos expert is available for this account yet.';
+    } else {
+      this.cosmosStatus = created.detail;
     }
-    this.cosmosStatus = created.detail;
-    this.post({ type: 'notice', message: created.detail });
+    this.post({ type: 'notice', message: refreshError || created.detail });
     await this.pushInitState();
   }
 
@@ -1495,8 +2678,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.experts = experts;
       }
       this.environments = environments;
-      this.agents = agents;
       this.projects = projects;
+      this.agents = agents.map((agent) => {
+        if (agent.location?.trim()) {
+          return agent;
+        }
+        const project = projects.find((item) => item.id === agent.projectId);
+        return { ...agent, location: project?.name ?? 'No file location' };
+      });
       this.integrations = integrations;
       const expert = this.chosenExpert();
       const personal = expert ? isPersonalVisibility(expert.visibility) : false;
@@ -1679,7 +2868,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.pendingBrowserHighlight = text;
       this.post({
         type: 'notice',
-        message: 'Circled. Auggie will use that highlight when this reply finishes.',
+        message: 'Marked. Auggie will use that browser markup when this reply finishes.',
       });
       return;
     }
@@ -1709,7 +2898,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       active ? `Active file: ${active.path}` : 'No editor file is open.',
       git,
       this.sharedBrowser
-        ? 'The shared browser tab is open in this window. Use vscode_browser_read and follow any laser circle.'
+        ? 'The shared browser tab is open in this window. Use vscode_browser_read and follow the user’s latest browser markup.'
         : 'No editor browser tab has been opened from Auggie.',
     ].join('\n\n');
     this.post({ type: 'userEcho', text: prompt });
@@ -1801,7 +2990,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.manager.dispose();
     const cfg = getConfig();
     this.manager = new AuggieManager((msg) => this.onManagerMessage(msg), {
-      model: this.model,
+      model: this.runtimeModel,
       thinkingEffort: this.thinkingEffort,
       appMode: this.appMode,
       permissionProfile: this.permissionProfile,
@@ -1824,6 +3013,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.manager.moveSession = (folderPath) => this.moveSessionTo(folderPath);
     this.manager.shareFile = (filePath) => this.shareFileWithCosmos(filePath);
+    this.syncBackgroundSubtaskHooks();
   }
 
   async chooseDefaultModelCommand(): Promise<void> {

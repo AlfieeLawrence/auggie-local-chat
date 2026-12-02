@@ -11,8 +11,11 @@ import css from 'highlight.js/lib/languages/css';
 import markdown from 'highlight.js/lib/languages/markdown';
 import type {
   ActiveFileInfo,
+  AgentChangeReview,
+  AgentFileChange,
   AppMode,
   AuthStateView,
+  BackgroundSubtaskSummary,
   ChatSessionInfo,
   ContextAttachment,
   ContextUsage,
@@ -25,6 +28,7 @@ import type {
   ThinkingEffort,
   WebviewToExtensionMessage,
 } from '../types';
+import { normalizeAvailableModel } from '../modelProfiles';
 
 hljs.registerLanguage('javascript', javascript);
 hljs.registerLanguage('typescript', typescript);
@@ -59,6 +63,18 @@ interface TurnState {
   markdownEl: HTMLElement | null;
   text: string;
   thought: string;
+  taskList: HTMLDetailsElement | null;
+  steps: Map<string, { item: HTMLLIElement; status: 'working' | 'success' | 'error' }>;
+  changeReviews: Map<string, AgentChangeReview>;
+  modelMeta: {
+    modelLabel: string;
+    provider: string;
+    routeReason?: string;
+    creditDelta?: number | null;
+    sessionCredits?: number | null;
+    unit?: string;
+  } | null;
+  modelMetaEl: HTMLElement | null;
 }
 
 const state = {
@@ -66,7 +82,7 @@ const state = {
   extraWorkspaces: [] as string[],
   activeFile: null as ActiveFileInfo | null,
   includeActiveFile: true,
-  model: 'prism' as ModelId,
+  model: 'sonnet4.5' as ModelId,
   models: [] as ModelOption[],
   thinkingEffort: 'medium' as ThinkingEffort,
   appMode: 'interactive' as AppMode,
@@ -86,7 +102,13 @@ const state = {
     agentId: '',
     environments: [] as Array<{ id: string; name: string; kind: string; visibility: string }>,
     experts: [] as Array<{ id: string; name: string; visibility: string; description: string }>,
-    agents: [] as Array<{ id: string; name: string; updatedAt: string }>,
+    agents: [] as Array<{
+      id: string;
+      name: string;
+      updatedAt: string;
+      projectId?: string;
+      location?: string;
+    }>,
     projects: [] as Array<{ id: string; name: string }>,
     integrations: [] as Array<{ id: string; status: string }>,
     status: '',
@@ -103,12 +125,17 @@ const state = {
   interruptPrompt: null as string | null,
   statusCardOpen: false,
   turns: new Map<string, TurnState>(),
+  agentChanges: [] as AgentChangeReview[],
+  backgroundTasks: [] as BackgroundSubtaskSummary[],
+  backgroundTaskMenuOpen: false,
+  promptMenuOpen: false,
+  promptMenuIndex: 0,
+  expandedControlCards: new Set<string>(),
   mcpOpen: false,
   settingsOpen: false,
   controlsOpen: false,
-  modelOpen: false,
-  usageOpen: false,
   historyOpen: false,
+  surfaceTransitioning: false,
   settingsModelOpen: false,
   sessions: [] as Array<{
     id: string;
@@ -146,6 +173,17 @@ const state = {
     message: 'Checking Auggie setup…',
   } as AuthStateView,
 };
+
+const CONTROL_STATE_MESSAGES = new Set([
+  'initState',
+  'authUpdated',
+  'modelsUpdated',
+  'usageUpdated',
+  'sessionsUpdated',
+  'cosmosUpdated',
+  'mcpUpdated',
+  'notice',
+]);
 
 const app = document.getElementById('app')!;
 
@@ -195,7 +233,48 @@ function renderMarkdown(raw: string): string {
   const clean = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
   });
-  return enhanceCodeBlocks(clean);
+  return enhanceCodeBlocks(linkFileReferences(clean));
+}
+
+function linkFileReferences(html: string): string {
+  const wrapper = document.createElement('div');
+  wrapper.innerHTML = html;
+  const walker = document.createTreeWalker(wrapper, NodeFilter.SHOW_TEXT);
+  const textNodes: Text[] = [];
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    const parent = node.parentElement;
+    if (
+      !parent?.closest('pre, code, a, button, .file-ref') &&
+      /[\\/]/.test(node.textContent ?? '')
+    ) {
+      textNodes.push(node);
+    }
+  }
+  const reference = /(?<![\w./\\-])((?:[A-Za-z]:[\\/])?(?:[\w.@-]+[\\/])+[\w.@-]+\.[A-Za-z0-9_-]+|[\w.@-]+\.[A-Za-z0-9_-]+(?::\d+))(?::(\d+))?/g;
+  for (const node of textNodes) {
+    const text = node.textContent ?? '';
+    reference.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    let offset = 0;
+    const fragment = document.createDocumentFragment();
+    let found = false;
+    while ((match = reference.exec(text))) {
+      found = true;
+      fragment.append(document.createTextNode(text.slice(offset, match.index)));
+      const link = el('a', 'file-ref', match[0]);
+      link.href = '#';
+      link.dataset.path = match[1].replace(/:\d+$/, '');
+      link.dataset.line = match[2] ?? (match[1].match(/:(\d+)$/)?.[1] ?? '');
+      fragment.appendChild(link);
+      offset = match.index + match[0].length;
+    }
+    if (found && node.parentNode) {
+      fragment.append(document.createTextNode(text.slice(offset)));
+      node.parentNode.replaceChild(fragment, node);
+    }
+  }
+  return wrapper.innerHTML;
 }
 
 function enhanceCodeBlocks(html: string): string {
@@ -299,11 +378,14 @@ function mountChat(): void {
   const actions = el('div', 'header-actions');
   const historyBtn = iconButton('☰', 'Saved sessions', () => {
     state.historyOpen = !state.historyOpen;
-    state.usageOpen = false;
     renderHistoryMenu();
-    renderUsagePopover();
   });
   historyBtn.id = 'history-button';
+  const tasksBtn = iconButton('◌', 'Background tasks', () => {
+    state.backgroundTaskMenuOpen = !state.backgroundTaskMenuOpen;
+    renderBackgroundTasks();
+  });
+  tasksBtn.id = 'background-tasks-button';
   const newBtn = iconButton('＋', 'New chat', () => {
     clearFeed(true);
     state.historyOpen = false;
@@ -318,7 +400,7 @@ function mountChat(): void {
   });
   settingsBtn.id = 'settings-button';
 
-  actions.append(historyBtn, newBtn, settingsBtn);
+  actions.append(historyBtn, tasksBtn, newBtn, settingsBtn);
   header.append(identity, switcher, badge, actions);
 
   const cosmosBar = el('div', 'cosmos-bar');
@@ -331,9 +413,23 @@ function mountChat(): void {
   // Feed
   const feed = el('div', 'feed');
   feed.id = 'feed';
+  feed.addEventListener('click', (event) => {
+    const target = event.target instanceof Element ? event.target.closest<HTMLAnchorElement>('a.file-ref') : null;
+    if (!target) {
+      return;
+    }
+    event.preventDefault();
+    post({
+      type: 'openFile',
+      path: target.dataset.path ?? '',
+      line: Number(target.dataset.line) || undefined,
+    });
+  });
 
   // Composer
   const composer = el('div', 'composer');
+  const promptMenu = el('div', 'prompt-menu');
+  promptMenu.id = 'prompt-menu';
   const enableDropTarget = (target: HTMLElement) => {
     target.addEventListener('dragenter', (event) => {
       event.preventDefault();
@@ -371,9 +467,28 @@ function mountChat(): void {
   textarea.rows = 2;
 
   textarea.addEventListener('keydown', (e) => {
+    if (state.promptMenuOpen && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      const count = promptMenu.querySelectorAll('.prompt-menu-item').length;
+      if (count) {
+        state.promptMenuIndex = (state.promptMenuIndex + (e.key === 'ArrowDown' ? 1 : count - 1)) % count;
+        updatePromptMenuSelection(promptMenu);
+      }
+      return;
+    }
+    if (state.promptMenuOpen && e.key === 'Escape') {
+      e.preventDefault();
+      promptMenu.classList.remove('open');
+      state.promptMenuOpen = false;
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
-      void submit();
+      if (state.promptMenuOpen) {
+        activatePromptMenuItem(promptMenu);
+      } else {
+        void submit();
+      }
     }
     if (e.key === '#' && textarea.selectionStart === textarea.value.length) {
       // Soft hint: open file picker when typing # at end
@@ -390,19 +505,40 @@ function mountChat(): void {
     textarea.style.height = 'auto';
     textarea.style.height = `${Math.min(160, textarea.scrollHeight)}px`;
     renderQueue();
+    renderPromptMenu(promptMenu);
+  });
+
+  textarea.addEventListener('paste', (event) => {
+    const image = Array.from(event.clipboardData?.items ?? []).find((item) => item.type.startsWith('image/'));
+    const file = image?.getAsFile();
+    if (!file) {
+      return;
+    }
+    event.preventDefault();
+    if (file.size > 8 * 1024 * 1024) {
+      showInlineNotice('That screenshot is over 8 MB. Resize it and paste again.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        post({ type: 'attachImage', name: file.name || 'Screenshot', mimeType: file.type, dataUrl: reader.result });
+      }
+    };
+    reader.onerror = () => showInlineNotice('Could not read that screenshot from the clipboard.');
+    reader.readAsDataURL(file);
   });
 
   const controls = el('div', 'controls');
 
-  const modelButton = el('button', 'model-button') as HTMLButtonElement;
-  modelButton.id = 'model';
-  modelButton.type = 'button';
-  modelButton.title = 'Models allowed for your Augment account';
-  modelButton.addEventListener('click', () => {
-    state.modelOpen = !state.modelOpen;
-    state.controlsOpen = false;
-    renderModelMenu();
-    renderControlsMenu();
+  const modelSelect = document.createElement('select');
+  modelSelect.id = 'model';
+  modelSelect.className = 'model-select';
+  modelSelect.title = 'Choose a model available to your account.';
+  modelSelect.setAttribute('aria-label', 'Model. Choose an Auto effort level or a fixed model.');
+  modelSelect.addEventListener('change', () => {
+    state.model = modelSelect.value;
+    post({ type: 'setModel', model: modelSelect.value });
   });
 
   const modeButton = el('button', 'mode-button') as HTMLButtonElement;
@@ -429,19 +565,13 @@ function mountChat(): void {
   const contextMeter = el('button', 'context-meter') as HTMLButtonElement;
   contextMeter.id = 'context-meter';
   contextMeter.type = 'button';
-  contextMeter.title = 'Usage';
-  contextMeter.addEventListener('click', (event) => {
-    event.stopPropagation();
-    state.usageOpen = !state.usageOpen;
-    state.modelOpen = false;
-    state.controlsOpen = false;
-    renderUsagePopover();
-    renderModelMenu();
-    renderControlsMenu();
+  contextMeter.title = 'Refresh usage. Full details are available from the Auggie status bar item.';
+  contextMeter.setAttribute('aria-label', 'Refresh usage details');
+  contextMeter.addEventListener('click', () => {
     post({ type: 'refreshUsage' });
   });
 
-  controls.append(modeButton, modelButton, contextMeter, sendBtn);
+  controls.append(modeButton, modelSelect, contextMeter, sendBtn);
   const queue = el('div', 'queue');
   queue.id = 'queue';
   const cosmosTarget = el('div', 'cosmos-target');
@@ -451,15 +581,11 @@ function mountChat(): void {
 
   const controlsMenu = el('div', 'controls-popover');
   controlsMenu.id = 'controls-popover';
-  const modelMenu = el('div', 'model-popover');
-  modelMenu.id = 'model-popover';
-  const usagePopover = el('div', 'usage-popover');
-  usagePopover.id = 'usage-popover';
   const statusCard = el('div', 'usage-popover status-card');
   statusCard.id = 'status-card';
   const historyPopover = el('div', 'history-popover');
   historyPopover.id = 'history-popover';
-  composer.append(controlsMenu, modelMenu, usagePopover, statusCard);
+  composer.append(controlsMenu, statusCard, promptMenu);
   header.appendChild(historyPopover);
   const sessionMenu = el('div', 'session-menu');
   sessionMenu.id = 'session-menu';
@@ -468,6 +594,7 @@ function mountChat(): void {
 
   renderStatus();
   renderChips();
+  renderPromptMenu(promptMenu);
   renderControlsMenu();
   renderModelMenu();
   updateContextMeter();
@@ -475,18 +602,6 @@ function mountChat(): void {
   renderSurfaceChrome();
   document.addEventListener('click', (event) => {
     const target = event.target as Node;
-    if (!document.getElementById('model')?.contains(target) && !document.getElementById('model-popover')?.contains(target)) {
-      if (state.modelOpen) {
-        state.modelOpen = false;
-        renderModelMenu();
-      }
-    }
-    if (!document.getElementById('context-meter')?.contains(target) && !document.getElementById('usage-popover')?.contains(target)) {
-      if (state.usageOpen) {
-        state.usageOpen = false;
-        renderUsagePopover();
-      }
-    }
     if (!document.getElementById('history-button')?.contains(target) && !document.getElementById('history-popover')?.contains(target)) {
       if (state.historyOpen) {
         state.historyOpen = false;
@@ -495,6 +610,10 @@ function mountChat(): void {
     }
     if (!document.getElementById('session-menu')?.contains(target)) {
       closeSessionMenu();
+    }
+    if (!promptMenu.contains(target) && target !== textarea) {
+      promptMenu.classList.remove('open');
+      state.promptMenuOpen = false;
     }
     const settingsPanel = document.getElementById('status-strip');
     const settingsButton = document.getElementById('settings-button');
@@ -527,17 +646,31 @@ function mountChat(): void {
   post({ type: 'ready' });
 }
 
-function availableModels(): Array<{ id: string; label: string }> {
-  const models =
-    state.models.length > 0
-      ? state.models
-      : [
-          { id: 'prism', label: 'Prism (Auto)' },
-          { id: 'sonnet4.5', label: 'Sonnet 4.5' },
-          { id: 'opus4.1', label: 'Opus 4.1' },
-          { id: 'haiku4.5', label: 'Haiku 4.5' },
-          { id: 'gpt5', label: 'GPT-5' },
-        ];
+function modelOptionTitle(model: ModelOption): string {
+  const cost = model.costTier ? `Estimated relative token cost: ${model.costTier}.` : '';
+  const rates = model.inputPricePerMillion !== undefined && model.outputPricePerMillion !== undefined
+    ? `Catalog rates: $${model.inputPricePerMillion}/M input, $${model.outputPricePerMillion}/M output.`
+    : 'Per-turn usage is reported after the response when Auggie provides it.';
+  const profile = model.profileSource === 'unknown'
+    ? 'No model profile is available; Auto prefers models with known profiles.'
+    : '';
+  return [model.provider, model.bestFor, cost, rates, profile].filter(Boolean).join(' ');
+}
+
+function availableModels(): ModelOption[] {
+  const fallback = [
+    { id: 'sonnet4.5', label: 'Sonnet 4.5' },
+    { id: 'opus4.1', label: 'Opus 4.1' },
+    { id: 'haiku4.5', label: 'Haiku 4.5' },
+    { id: 'gpt5', label: 'GPT-5' },
+    { id: 'sonnet4', label: 'Sonnet 4' },
+  ];
+  const sourceModels = state.models.length > 0
+    ? state.models
+    : fallback.map(normalizeAvailableModel).filter((model): model is ModelOption => model !== undefined);
+  const models = [
+    ...sourceModels.filter((model) => !/prism/i.test(`${model.id} ${model.label}`)),
+  ];
   if (!models.some((m) => m.id === state.model) && state.model) {
     return [{ id: state.model, label: state.model }, ...models];
   }
@@ -545,38 +678,24 @@ function availableModels(): Array<{ id: string; label: string }> {
 }
 
 function renderModelMenu(): void {
-  const button = document.getElementById('model');
-  const menu = document.getElementById('model-popover');
-  if (!button || !menu) {
+  const select = document.getElementById('model') as HTMLSelectElement | null;
+  if (!select) {
     return;
   }
-  const current = availableModels().find((m) => m.id === state.model);
-  button.textContent = current?.label ?? state.model;
-  menu.classList.toggle('open', state.modelOpen);
-  menu.innerHTML = '';
-  if (!state.modelOpen) {
-    return;
+  const models = availableModels();
+  const signature = JSON.stringify(models);
+  if (select.dataset.optionsSignature !== signature) {
+    select.replaceChildren();
+    for (const model of models) {
+      const option = document.createElement('option');
+      option.value = model.id;
+      option.textContent = model.label;
+      option.title = modelOptionTitle(model);
+      select.appendChild(option);
+    }
+    select.dataset.optionsSignature = signature;
   }
-  menu.appendChild(el('div', 'popover-section-label', 'MODEL'));
-  for (const model of availableModels()) {
-    const item = el(
-      'button',
-      `option-row compact${model.id === state.model ? ' selected' : ''}`,
-    ) as HTMLButtonElement;
-    item.type = 'button';
-    item.append(
-      el('span', 'option-copy'),
-      el('span', 'option-check', model.id === state.model ? '✓' : ''),
-    );
-    item.querySelector('.option-copy')!.append(el('strong', undefined, model.label));
-    item.addEventListener('click', () => {
-      state.model = model.id;
-      state.modelOpen = false;
-      post({ type: 'setModel', model: model.id });
-      renderModelMenu();
-    });
-    menu.appendChild(item);
-  }
+  select.value = state.model;
 }
 
 function iconButton(glyph: string, title: string, onClick: () => void): HTMLButtonElement {
@@ -585,6 +704,145 @@ function iconButton(glyph: string, title: string, onClick: () => void): HTMLButt
   btn.title = title;
   btn.addEventListener('click', onClick);
   return btn;
+}
+
+type PromptMenuAction = 'insert' | 'active' | 'file' | 'folder' | 'diff' | 'terminal' | 'session';
+
+interface PromptMenuItem {
+  token: string;
+  title: string;
+  description: string;
+  action: PromptMenuAction;
+}
+
+const slashMenuItems: PromptMenuItem[] = [
+  { token: '/explain', title: '/explain', description: 'Explain the selection or active file', action: 'insert' },
+  { token: '/fix', title: '/fix', description: 'Find and fix an issue', action: 'insert' },
+  { token: '/test', title: '/test', description: 'Run or add a focused test', action: 'insert' },
+  { token: '/doc', title: '/doc', description: 'Write concise documentation', action: 'insert' },
+];
+
+const contextMenuItems: PromptMenuItem[] = [
+  { token: '@active', title: 'Active file', description: 'Attach the file open in the editor', action: 'active' },
+  { token: '@file', title: 'File…', description: 'Choose a file from your workspace', action: 'file' },
+  { token: '@folder', title: 'Folder…', description: 'Choose a folder for context', action: 'folder' },
+  { token: '@diff', title: 'Git diff', description: 'Attach current working tree changes', action: 'diff' },
+  { token: '@terminal', title: 'Terminal', description: 'Attach the last terminal command and output', action: 'terminal' },
+  { token: '@session', title: 'Past session…', description: 'Bring a saved conversation into this chat', action: 'session' },
+];
+
+function promptTrigger(input: HTMLTextAreaElement): { token: string; start: number } | undefined {
+  const beforeCursor = input.value.slice(0, input.selectionStart);
+  const match = /(^|\s)([@/][\w-]*)$/.exec(beforeCursor);
+  return match ? { token: match[2], start: match.index + match[1].length } : undefined;
+}
+
+function promptItemsFor(token: string): PromptMenuItem[] {
+  const items = token.startsWith('/') ? slashMenuItems : contextMenuItems;
+  const query = token.toLowerCase();
+  return items.filter((item) => item.token.toLowerCase().startsWith(query));
+}
+
+function renderPromptMenu(menu: HTMLElement): void {
+  const input = document.getElementById('prompt') as HTMLTextAreaElement | null;
+  if (!input) {
+    return;
+  }
+  const trigger = promptTrigger(input);
+  const items = trigger ? promptItemsFor(trigger.token) : [];
+  menu.replaceChildren();
+  if (!items.length) {
+    menu.classList.remove('open');
+    state.promptMenuOpen = false;
+    return;
+  }
+  state.promptMenuIndex = Math.min(state.promptMenuIndex, items.length - 1);
+  items.forEach((item, index) => {
+    const button = el('button', `prompt-menu-item${index === state.promptMenuIndex ? ' active' : ''}`) as HTMLButtonElement;
+    button.type = 'button';
+    button.dataset.token = item.token;
+    button.append(el('strong', 'prompt-menu-title', item.title), el('span', 'prompt-menu-description', item.description));
+    button.addEventListener('mousedown', (event) => event.preventDefault());
+    button.addEventListener('click', () => runPromptMenuAction(item));
+    menu.appendChild(button);
+  });
+  menu.classList.add('open');
+  state.promptMenuOpen = true;
+}
+
+function updatePromptMenuSelection(menu: HTMLElement): void {
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('.prompt-menu-item'));
+  items.forEach((item, index) => item.classList.toggle('active', index === state.promptMenuIndex));
+  items[state.promptMenuIndex]?.scrollIntoView({ block: 'nearest' });
+}
+
+function activatePromptMenuItem(menu: HTMLElement): void {
+  const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('.prompt-menu-item'));
+  const selected = items[state.promptMenuIndex];
+  const item = [...slashMenuItems, ...contextMenuItems].find((entry) => entry.token === selected?.dataset.token);
+  if (item) {
+    runPromptMenuAction(item);
+  }
+}
+
+function runPromptMenuAction(item: PromptMenuItem): void {
+  const input = document.getElementById('prompt') as HTMLTextAreaElement | null;
+  if (!input) {
+    return;
+  }
+  const trigger = promptTrigger(input);
+  if (trigger) {
+    input.value = `${input.value.slice(0, trigger.start)}${input.value.slice(input.selectionStart)}`;
+    input.selectionStart = input.selectionEnd = trigger.start;
+  }
+  const menu = document.getElementById('prompt-menu');
+  menu?.classList.remove('open');
+  state.promptMenuOpen = false;
+  if (item.action === 'insert') {
+    const cursor = input.selectionStart;
+    input.value = `${input.value.slice(0, cursor)}${item.token} ${input.value.slice(cursor)}`;
+    input.selectionStart = input.selectionEnd = cursor + item.token.length + 1;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.focus();
+    return;
+  }
+  switch (item.action) {
+    case 'active':
+      if (state.activeFile) {
+        if (!state.attachments.some((attachment) => attachment.path === state.activeFile?.path)) {
+          state.attachments.push({ type: 'file', label: state.activeFile.label, path: state.activeFile.path });
+        }
+        renderChips();
+      } else {
+        post({ type: 'pickOpenFile' });
+      }
+      break;
+    case 'file':
+      post({ type: 'pickFile' });
+      break;
+    case 'folder':
+      post({ type: 'pickExternalFolder' });
+      break;
+    case 'diff':
+      post({ type: 'attachGitDiff' });
+      break;
+    case 'terminal':
+      post({ type: 'attachTerminal' });
+      break;
+    case 'session':
+      post({ type: 'attachPastSession' });
+      break;
+  }
+  input.focus();
+}
+
+function showInlineNotice(message: string): void {
+  const feed = document.getElementById('feed');
+  if (!feed) {
+    return;
+  }
+  feed.appendChild(el('div', 'notice-banner', message));
+  scrollFeed();
 }
 
 function makeToggle(
@@ -663,18 +921,18 @@ const PERMISSION_DETAILS: Record<
   manual: {
     label: 'Manual permissions',
     icon: '⌁',
-    description: 'Asks when approval settings don’t apply',
+    description: 'Ask before reads, edits, terminal commands, and MCP tool calls',
   },
   assisted: {
     label: 'Assisted permissions',
     icon: '✧',
-    description: 'Evaluates risk before running tools',
+    description: 'Ask before edits, terminal commands, and MCP tool calls',
     recommended: true,
   },
   allow_all: {
     label: 'Allow all',
     icon: '△',
-    description: 'Runs tool calls without asking',
+    description: 'Run eligible tools without prompts; terminal guard can still ask',
   },
 };
 
@@ -767,6 +1025,9 @@ function renderControlsMenu(): void {
   });
   guard.append(el('span', 'option-icon', '⬡'), guardCopy, guardToggle);
   menu.appendChild(guard);
+  menu.appendChild(
+    el('div', 'cosmos-hint', 'Configured local MCP servers can connect when Auggie starts. Assisted mode asks before their tools run.'),
+  );
 
   const browserRow = el('label', 'guard-row');
   const browserCopy = el('span', 'option-copy');
@@ -890,6 +1151,7 @@ function renderStatus(): void {
   for (const model of availableModels()) {
     const option = el('option', undefined, model.label) as HTMLOptionElement;
     option.value = model.id;
+    option.title = modelOptionTitle(model);
     modelSelect.appendChild(option);
   }
   modelSelect.value = state.model;
@@ -911,6 +1173,32 @@ function renderStatus(): void {
   );
   effortGroup.appendChild(effort);
   modelSection.append(modelGroup, effortGroup);
+  const modelCatalog = el('details', 'model-catalog');
+  const modelCatalogSummary = el(
+    'summary',
+    undefined,
+    `Available models · ${state.models.filter((model) => !/prism/i.test(`${model.id} ${model.label}`)).length}`,
+  );
+  modelCatalog.appendChild(modelCatalogSummary);
+  const modelCatalogList = el('div', 'model-catalog-list');
+  for (const model of state.models.filter((item) => !/prism/i.test(`${item.id} ${item.label}`))) {
+    const row = el('div', 'model-catalog-row');
+    row.append(
+      el('strong', 'model-catalog-name', model.label),
+      el('span', 'model-catalog-provider', `${model.provider ?? 'Provider not listed'} · ${model.costTier ?? 'cost profile unavailable'} relative cost`),
+      el('span', 'model-catalog-best-for', model.bestFor ?? 'Model guidance is not available.'),
+    );
+    if (model.inputPricePerMillion !== undefined && model.outputPricePerMillion !== undefined) {
+      row.appendChild(el('span', 'model-catalog-pricing', `$${model.inputPricePerMillion}/M input · $${model.outputPricePerMillion}/M output`));
+    }
+    modelCatalogList.appendChild(row);
+  }
+  if (!modelCatalogList.childElementCount) {
+    modelCatalogList.appendChild(el('span', 'model-catalog-best-for', 'Sign in and refresh the model list to see models allowed for your account.'));
+  }
+  modelCatalog.appendChild(modelCatalogList);
+  modelCatalog.appendChild(el('div', 'model-catalog-note', 'Availability and any supplied capability or price data come from your Augment account. When the account omits a profile, Auto uses a conservative built-in family profile; unprofiled models remain selectable but are not preferred for automatic routing. Reported per-reply usage is measured from your Auggie session.'));
+  modelSection.appendChild(modelCatalog);
   strip.appendChild(modelSection);
 
   const sessionSection = el('section', 'settings-section');
@@ -1033,27 +1321,31 @@ function renderChips(): void {
   }
   chips.innerHTML = '';
 
-  if (state.activeFile && state.includeActiveFile) {
-    const chip = el('span', 'chip active-file');
-    chip.appendChild(document.createTextNode(`Active: ${state.activeFile.label}`));
-    const pin = el('button', 'chip-pin', '⌖') as HTMLButtonElement;
+  if (state.activeFile) {
+    const chip = el('span', `chip active-file${state.includeActiveFile ? '' : ' muted'}`);
+    chip.appendChild(document.createTextNode(`Open: ${state.activeFile.label}`));
+    const pin = el('button', 'chip-pin', '+') as HTMLButtonElement;
     pin.type = 'button';
-    pin.title = 'Pin this file for the session';
+    pin.title = 'Add the open file to chat context';
+    pin.setAttribute('aria-label', `Add ${state.activeFile.label} to chat context`);
     pin.addEventListener('click', () => post({ type: 'pinActiveFile' }));
-    const x = el('button', undefined, '×') as HTMLButtonElement;
-    x.type = 'button';
-    x.title = 'Skip active file for next prompt';
-    x.addEventListener('click', () => {
-      state.includeActiveFile = false;
-      renderChips();
-    });
-    chip.append(pin, x);
+    chip.appendChild(pin);
+    if (state.includeActiveFile) {
+      const x = el('button', undefined, '×') as HTMLButtonElement;
+      x.type = 'button';
+      x.title = 'Skip active file for next prompt';
+      x.addEventListener('click', () => {
+        state.includeActiveFile = false;
+        renderChips();
+      });
+      chip.appendChild(x);
+    }
     chips.appendChild(chip);
   }
 
   for (const a of state.attachments) {
     const chip = el('span', `chip${a.pinned ? ' pinned' : ''}`);
-    const prefix = a.type === 'folder' ? '@' : a.type === 'selection' ? 'SEL' : '#';
+    const prefix = a.type === 'folder' ? '@' : a.type === 'selection' ? 'SEL' : /\.(png|jpe?g|webp|gif)$/i.test(a.path) ? 'IMG' : '#';
     chip.appendChild(document.createTextNode(`${a.pinned ? '⌖ ' : ''}${prefix}${a.label}`));
     if (a.remotePath) {
       chip.title = `Uploaded to ${a.remotePath}`;
@@ -1062,6 +1354,7 @@ function renderChips(): void {
     x.type = 'button';
     x.addEventListener('click', () => {
       state.attachments = state.attachments.filter((x) => x !== a);
+      post({ type: 'removeTemporaryAttachment', path: a.path });
       if (a.type === 'folder') {
         post({ type: 'removeExternalFolder', path: a.path });
       }
@@ -1078,13 +1371,7 @@ function renderChips(): void {
   const addFolder = el('button', 'chip-add', '+ Folder') as HTMLButtonElement;
   addFolder.type = 'button';
   addFolder.addEventListener('click', () => post({ type: 'pickExternalFolder' }));
-
-  const pinOpen = el('button', 'chip-add', '⌖ Open tab') as HTMLButtonElement;
-  pinOpen.type = 'button';
-  pinOpen.title = 'Pin a currently open file';
-  pinOpen.addEventListener('click', () => post({ type: 'pickOpenFile' }));
-
-  chips.append(addFile, pinOpen, addFolder);
+  chips.append(addFile, addFolder);
 }
 
 function renderFeedGate(): void {
@@ -1266,13 +1553,19 @@ function setComposerEnabled(enabled: boolean): void {
   const prompt = document.getElementById('prompt') as HTMLTextAreaElement | null;
   const send = document.getElementById('send') as HTMLButtonElement | null;
   const composer = document.querySelector('.composer');
+  const pendingReview = state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'));
+  const available = enabled && !pendingReview;
   if (prompt) {
-    prompt.disabled = !enabled;
+    prompt.disabled = !available;
+    prompt.placeholder = pendingReview
+      ? 'Keep or undo the staged file changes above to continue…'
+      : 'Ask Auggie anything…';
   }
   if (send) {
-    send.disabled = !enabled;
+    send.disabled = !available;
+    send.title = pendingReview ? 'Review the staged file changes to continue' : 'Send message (Enter)';
   }
-  composer?.classList.toggle('disabled', !enabled);
+  composer?.classList.toggle('disabled', !available);
 }
 
 function clearFeed(showEmpty: boolean): void {
@@ -1350,7 +1643,11 @@ function renderQueue(): void {
   }
   host.innerHTML = '';
   const draft = (document.getElementById('prompt') as HTMLTextAreaElement | null)?.value.trim() ?? '';
-  const visible = state.streaming || state.queue.length > 0 || Boolean(state.interruptPrompt);
+  const pendingReviewCount = state.agentChanges.reduce(
+    (count, review) => count + review.files.filter((file) => file.status === 'pending').length,
+    0,
+  );
+  const visible = state.streaming || state.queue.length > 0 || Boolean(state.interruptPrompt) || pendingReviewCount > 0;
   host.classList.toggle('open', visible);
   if (!visible) {
     return;
@@ -1360,6 +1657,11 @@ function renderQueue(): void {
   } else if (state.streaming) {
     host.appendChild(
       el('div', 'queue-hint', 'Enter queues the message. Send now stops the current reply and sends it.'),
+    );
+  }
+  if (pendingReviewCount > 0) {
+    host.appendChild(
+      el('div', 'queue-hint', `Review ${pendingReviewCount} staged file change${pendingReviewCount === 1 ? '' : 's'} above to continue.`),
     );
   }
   for (const item of state.queue) {
@@ -1405,6 +1707,10 @@ function renderQueue(): void {
 }
 
 function drainQueue(): void {
+  if (state.streaming || state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
+    renderQueue();
+    return;
+  }
   if (state.interruptPrompt) {
     const prompt = state.interruptPrompt;
     state.interruptPrompt = null;
@@ -1426,6 +1732,10 @@ async function submit(): Promise<void> {
   }
   if (state.auth.phase !== 'ok') {
     renderFeedGate();
+    return;
+  }
+  if (state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
+    renderQueue();
     return;
   }
   textarea.value = '';
@@ -1456,6 +1766,11 @@ function getOrCreateTurn(turnId: string): TurnState {
     markdownEl: null,
     text: '',
     thought: '',
+    taskList: null,
+    steps: new Map(),
+    changeReviews: new Map(),
+    modelMeta: null,
+    modelMetaEl: null,
   };
   state.turns.set(turnId, turn);
   return turn;
@@ -1478,9 +1793,162 @@ function ensureThinking(turn: TurnState): void {
 function ensureMarkdown(turn: TurnState): HTMLElement {
   if (!turn.markdownEl) {
     turn.markdownEl = el('div', 'markdown');
-    turn.root.appendChild(turn.markdownEl);
+    if (turn.taskList) {
+      turn.root.insertBefore(turn.markdownEl, turn.taskList);
+    } else {
+      turn.root.appendChild(turn.markdownEl);
+    }
   }
   return turn.markdownEl;
+}
+
+function renderTurnModelMeta(turn: TurnState): void {
+  const meta = turn.modelMeta;
+  if (!meta) return;
+  if (!turn.modelMetaEl) {
+    turn.modelMetaEl = el('div', 'turn-model-meta');
+    turn.root.appendChild(turn.modelMetaEl);
+  }
+  const parts: string[] = [];
+  parts.push('Model');
+  parts.push(meta.modelLabel);
+  if (meta.provider && meta.provider !== 'Provider not listed' && !meta.modelLabel.toLowerCase().includes(meta.provider.toLowerCase())) {
+    parts.push(meta.provider);
+  }
+  if (meta.creditDelta != null && meta.unit) {
+    parts.push(`${meta.creditDelta >= 0 ? '+' : ''}${meta.creditDelta.toLocaleString(undefined, { maximumFractionDigits: 4 })} ${meta.unit} this turn`);
+  } else if (meta.sessionCredits != null && meta.unit) {
+    parts.push(`Session: ${meta.sessionCredits.toLocaleString(undefined, { maximumFractionDigits: 4 })} ${meta.unit}`);
+  } else if (meta.creditDelta === null) {
+    parts.push('Turn usage not reported');
+  }
+  turn.modelMetaEl.textContent = parts.join(' · ');
+  turn.modelMetaEl.title = meta.routeReason || 'Model selected for this response';
+  turn.modelMetaEl.setAttribute('aria-label', parts.join(', '));
+}
+
+function renderChangeReview(review: AgentChangeReview): void {
+  if (app.dataset.surface !== 'chat') {
+    return;
+  }
+  const turn = getOrCreateTurn(review.turnId);
+  turn.changeReviews.set(review.id, review);
+  let card = turn.root.querySelector<HTMLDivElement>(`[data-review-id="${review.id}"]`);
+  if (!card) {
+    card = el('div', 'change-review') as HTMLDivElement;
+    card.dataset.reviewId = review.id;
+    turn.root.appendChild(card);
+  }
+  card.replaceChildren();
+  const pending = review.files.filter((file) => file.status === 'pending');
+  const notUndone = review.files.some((file) => file.status !== 'reverted');
+  const header = el('div', 'change-review-header');
+  const heading = el('strong', 'change-review-title', `Review changes · ${review.files.length}`);
+  const actions = el('div', 'change-review-actions');
+  if (pending.length) {
+    const keepAll = el('button', 'change-action secondary', 'Keep all') as HTMLButtonElement;
+    keepAll.type = 'button';
+    keepAll.addEventListener('click', () => {
+      for (const file of pending) {
+        post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
+      }
+    });
+    actions.appendChild(keepAll);
+  }
+  if (notUndone) {
+    const undoTurn = el('button', 'change-action subtle', 'Undo turn') as HTMLButtonElement;
+    undoTurn.type = 'button';
+    undoTurn.title = 'Restore all files to how they were before this turn';
+    undoTurn.addEventListener('click', () => post({ type: 'undoAgentTurn', reviewId: review.id }));
+    actions.appendChild(undoTurn);
+  }
+  header.append(heading, actions);
+  card.append(header);
+  card.appendChild(
+    el(
+      'p',
+      'change-review-note',
+      pending.length
+        ? 'These edits are staged for review. Open a diff, then keep or undo each file.'
+        : notUndone
+          ? 'These edits are kept in your workspace.'
+          : 'This turn has been restored to its original files.',
+    ),
+  );
+
+  const list = el('div', 'change-file-list');
+  for (const file of review.files) {
+    const row = el('div', `change-file${file.status === 'reverted' ? ' reverted' : ''}`);
+    const details = el('div', 'change-file-details');
+    const name = el('strong', 'change-file-name', file.label);
+    name.title = file.path;
+    const relative = state.workspaceRoot && file.path.toLowerCase().startsWith(state.workspaceRoot.toLowerCase())
+      ? file.path.slice(state.workspaceRoot.length).replace(/^[\\/]+/, '')
+      : file.path;
+    details.append(name, el('small', 'change-file-path', `${file.kind} · ${relative}`));
+    const buttons = el('div', 'change-file-actions');
+    const diff = el('button', 'change-action secondary', 'Review') as HTMLButtonElement;
+    diff.type = 'button';
+    diff.title = 'Open a side-by-side diff';
+    diff.addEventListener('click', () => post({ type: 'reviewAgentFile', reviewId: review.id, fileId: file.id }));
+    const keep = el('button', 'change-action primary', file.status === 'kept' ? 'Kept' : 'Keep') as HTMLButtonElement;
+    keep.type = 'button';
+    keep.disabled = file.status !== 'pending';
+    keep.addEventListener('click', () => post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id }));
+    const undo = el('button', 'change-action subtle', file.status === 'reverted' ? 'Undone' : 'Undo') as HTMLButtonElement;
+    undo.type = 'button';
+    undo.disabled = file.status === 'reverted';
+    undo.addEventListener('click', () => post({ type: 'undoAgentFile', reviewId: review.id, fileId: file.id }));
+    buttons.append(diff, keep, undo);
+    row.append(details, buttons);
+    list.appendChild(row);
+  }
+  card.appendChild(list);
+  scrollFeed();
+}
+
+function ensureTaskList(turn: TurnState): HTMLDetailsElement {
+  if (!turn.taskList) {
+    const details = el('details', 'task-list') as HTMLDetailsElement;
+    const summary = el('summary', undefined, 'Steps');
+    const list = el('ol', 'task-steps');
+    details.append(summary, list);
+    turn.root.appendChild(details);
+    turn.taskList = details;
+  }
+  return turn.taskList;
+}
+
+function addTaskStep(turn: TurnState, id: string, title: string): void {
+  if (turn.steps.has(id)) {
+    return;
+  }
+  const list = ensureTaskList(turn).querySelector('.task-steps')!;
+  const item = el('li', 'task-step working') as HTMLLIElement;
+  item.append(el('span', 'task-step-status', '◌'), el('span', 'task-step-title', title));
+  list.appendChild(item);
+  turn.steps.set(id, { item, status: 'working' });
+  const summary = turn.taskList?.querySelector('summary');
+  if (summary) {
+    summary.textContent = `Steps · ${turn.steps.size}`;
+  }
+  if (turn.markdownEl && turn.taskList) {
+    turn.root.appendChild(turn.taskList);
+  }
+}
+
+function finishTaskStep(turn: TurnState | undefined, id: string, status: 'success' | 'error'): void {
+  const step = turn?.steps.get(id);
+  if (!step) {
+    return;
+  }
+  step.status = status;
+  step.item.classList.remove('working');
+  step.item.classList.add(status);
+  const marker = step.item.querySelector('.task-step-status');
+  if (marker) {
+    marker.textContent = status === 'success' ? '✓' : '×';
+  }
 }
 
 function handleHostMessage(msg: ExtensionToWebviewMessage): void {
@@ -1516,6 +1984,8 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (msg.sessions) {
         state.sessions = msg.sessions;
       }
+      state.agentChanges = msg.agentChanges ?? [];
+      state.backgroundTasks = msg.backgroundTasks ?? [];
       syncControlsFromState();
       renderStatus();
       renderChips();
@@ -1523,8 +1993,13 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       renderFeedGate();
       renderControlsMenu();
       updateContextMeter();
-      renderUsagePopover();
       renderHistoryMenu();
+      renderBackgroundTasks();
+      if (state.auth.phase === 'ok') {
+        for (const review of state.agentChanges) {
+          renderChangeReview(review);
+        }
+      }
       break;
 
     case 'authUpdated':
@@ -1540,6 +2015,11 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       syncControlsFromState();
       break;
 
+    case 'backgroundTasksUpdated':
+      state.backgroundTasks = msg.tasks;
+      renderBackgroundTasks();
+      break;
+
     case 'contextUsage':
       state.contextUsage = msg.usage;
       updateContextMeter();
@@ -1550,7 +2030,6 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'usageUpdated':
       state.usage = msg.usage;
-      renderUsagePopover();
       if (state.settingsOpen) {
         renderStatus();
       }
@@ -1563,10 +2042,17 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'sessionHistory':
       showSessionHistory(msg.messages);
+      for (const review of state.agentChanges) {
+        renderChangeReview(review);
+      }
       break;
 
     case 'cosmosUpdated':
       state.cosmos = msg.cosmos;
+      renderHistoryMenu();
+      if (state.controlsOpen) {
+        renderControlsMenu();
+      }
       break;
 
     case 'userEcho': {
@@ -1653,7 +2139,37 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'turnStart': {
       setStreaming(true);
-      getOrCreateTurn(msg.turnId);
+      const turn = getOrCreateTurn(msg.turnId);
+      turn.modelMeta = {
+        modelLabel: msg.modelLabel,
+        provider: msg.provider,
+        routeReason: msg.routeReason,
+      };
+      break;
+    }
+
+    case 'agentChangesReady':
+      state.agentChanges = [
+        msg.review,
+        ...state.agentChanges.filter((review) => review.id !== msg.review.id),
+      ].slice(0, 12);
+      renderChangeReview(msg.review);
+      setComposerEnabled(state.auth.phase === 'ok');
+      renderQueue();
+      break;
+
+    case 'agentChangeStatus': {
+      const review = state.agentChanges.find((item) => item.id === msg.reviewId);
+      const file = review?.files.find((item) => item.id === msg.fileId);
+      if (review && file) {
+        file.status = msg.status;
+        renderChangeReview(review);
+      }
+      setComposerEnabled(state.auth.phase === 'ok');
+      if (!state.agentChanges.some((item) => item.files.some((change) => change.status === 'pending'))) {
+        drainQueue();
+      }
+      renderQueue();
       break;
     }
 
@@ -1702,6 +2218,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
         turn.root.appendChild(card);
       }
       turn.tools.set(msg.toolCallId, card);
+      addTaskStep(turn, msg.toolCallId, msg.title);
       scrollFeed();
       break;
     }
@@ -1712,6 +2229,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (!card) {
         break;
       }
+      finishTaskStep(turn, msg.toolCallId, msg.status);
       const status = card.querySelector('.status');
       if (status) {
         status.classList.remove('spin');
@@ -1731,6 +2249,8 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     case 'permissionRequest': {
       const feed = ensureFeedClearEmpty();
       const card = el('div', 'permission-card');
+      card.setAttribute('role', 'group');
+      card.setAttribute('aria-label', `${msg.title} approval request`);
       card.append(
         el('div', 'permission-icon', '!'),
         el('div', 'permission-copy'),
@@ -1740,18 +2260,36 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
         el('strong', undefined, msg.title),
         el('pre', 'permission-detail', msg.detail),
       );
+      const hasAlwaysAllow = msg.options.some((option) => option.kind === 'allow_always');
+      copy.appendChild(
+        el(
+          'div',
+          'permission-note',
+          hasAlwaysAllow
+            ? 'Choose once, or use the always option for similar requests.'
+            : 'This request will wait here until you approve or reject it.',
+        ),
+      );
       const buttons = el('div', 'permission-actions');
       const sorted = [...msg.options].sort((a, b) => {
-        const order = ['reject_once', 'reject_always', 'allow_once', 'allow_always'];
+        const order = ['allow_once', 'allow_always', 'reject_once', 'reject_always'];
         return order.indexOf(a.kind) - order.indexOf(b.kind);
       });
       for (const option of sorted) {
         const button = el(
           'button',
-          option.kind.startsWith('allow') ? 'primary-btn small' : 'secondary-btn',
+          option.kind === 'allow_once' ? 'primary-btn small' : 'secondary-btn small',
           option.name,
         ) as HTMLButtonElement;
         button.type = 'button';
+        button.setAttribute('aria-label', `${option.name}. ${option.kind.replace(/_/g, ' ')}`);
+        button.title = option.kind === 'allow_always'
+          ? 'Always allow similar requests when Auggie offers this option.'
+          : option.kind === 'reject_always'
+            ? 'Always reject similar requests when Auggie offers this option.'
+            : option.kind === 'allow_once'
+              ? 'Approve this request once.'
+              : 'Reject this request once.';
         button.addEventListener('click', () => {
           post({
             type: 'permissionResponse',
@@ -1778,9 +2316,28 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
           summary.textContent = 'Thought';
         }
       }
+      if (turn) {
+        turn.modelMeta = {
+          modelLabel: msg.modelLabel,
+          provider: msg.provider,
+          routeReason: msg.routeReason,
+        };
+        renderTurnModelMeta(turn);
+      }
       setStreaming(false);
       scrollFeed();
       drainQueue();
+      break;
+    }
+
+    case 'turnUsageUpdated': {
+      const turn = state.turns.get(msg.turnId);
+      if (turn?.modelMeta) {
+        turn.modelMeta.creditDelta = msg.creditDelta;
+        turn.modelMeta.sessionCredits = msg.sessionCredits;
+        turn.modelMeta.unit = msg.unit;
+        renderTurnModelMeta(turn);
+      }
       break;
     }
 
@@ -1796,7 +2353,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     }
   }
   if (app.dataset.surface === 'control') {
-    if (!isStreamEvent(msg.type)) {
+    if (CONTROL_STATE_MESSAGES.has(msg.type)) {
       renderControl();
     }
   } else if (app.dataset.surface === 'status') {
@@ -1835,42 +2392,6 @@ function updateBadge(): void {
   }
 }
 
-function renderUsagePopover(): void {
-  const popover = document.getElementById('usage-popover');
-  if (!popover) {
-    return;
-  }
-  popover.classList.toggle('open', state.usageOpen);
-  popover.innerHTML = '';
-  if (!state.usageOpen) {
-    return;
-  }
-  popover.append(
-    el('div', 'usage-kicker', 'Usage'),
-    el('div', 'usage-title', 'Context'),
-  );
-  const percent = Math.max(0, Math.min(100, state.contextUsage.percent));
-  const figure = el('div', 'usage-figure');
-  figure.append(el('strong', undefined, `${Math.round(percent)}%`), el('span', undefined, 'used'));
-  popover.append(figure, makeProgressBar(percent));
-  const contextRow = el('div', 'usage-row');
-  contextRow.append(
-    el('span', undefined, 'Context window'),
-    el('span', undefined, `${compactNumber(state.contextUsage.used)} / ${compactNumber(state.contextUsage.size)}`),
-  );
-  const chatRow = el('div', 'usage-row');
-  chatRow.append(
-    el('span', undefined, 'This chat'),
-    el('span', undefined, formatCredits(state.usage.sessionCredits, state.usage.sessionUnit)),
-  );
-  const allRow = el('div', 'usage-row');
-  allRow.append(
-    el('span', undefined, 'All tracked chats'),
-    el('span', undefined, formatCredits(state.usage.overallCredits, state.usage.overallUnit)),
-  );
-  popover.append(contextRow, chatRow, allRow, el('div', 'usage-note', state.usage.note));
-}
-
 function closeSessionMenu(): void {
   document.getElementById('session-menu')?.classList.remove('open');
 }
@@ -1905,6 +2426,114 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
   menu.style.top = `${Math.min(event.clientY, window.innerHeight - 40)}px`;
 }
 
+function createSessionLocationGroup(
+  container: HTMLElement,
+  location: string,
+  count: number,
+  open = false,
+): HTMLElement {
+  const details = el('details', 'session-location-group') as HTMLDetailsElement;
+  details.open = open;
+  const summary = el('summary', 'session-location-summary');
+  summary.title = location;
+  summary.append(
+    el('span', 'session-location-name', location),
+    el('span', 'session-location-count', String(count)),
+  );
+  const items = el('div', 'session-location-items');
+  details.append(summary, items);
+  container.appendChild(details);
+  return items;
+}
+
+function appendLocalSessionGroups(container: HTMLElement, deletable = false): void {
+  if (!state.sessions.length) {
+    container.appendChild(el('div', 'usage-note', 'Saved chats appear here after the first message.'));
+    return;
+  }
+  const groups = new Map<string, typeof state.sessions>();
+  for (const session of state.sessions) {
+    const location = session.workspace?.trim() || 'No file location';
+    const group = groups.get(location) ?? [];
+    group.push(session);
+    groups.set(location, group);
+  }
+  const currentWorkspace = normalizeWorkspaceLocation(state.workspaceRoot ?? '');
+  const orderedGroups = [...groups.entries()].sort(([left], [right]) => {
+    const leftCurrent = currentWorkspace && normalizeWorkspaceLocation(left) === currentWorkspace;
+    const rightCurrent = currentWorkspace && normalizeWorkspaceLocation(right) === currentWorkspace;
+    if (leftCurrent !== rightCurrent) {
+      return leftCurrent ? -1 : 1;
+    }
+    return 0;
+  });
+  for (const [location, sessions] of orderedGroups) {
+    const isCurrentWorkspace = Boolean(
+      currentWorkspace && normalizeWorkspaceLocation(location) === currentWorkspace,
+    );
+    const items = createSessionLocationGroup(container, location, sessions.length, isCurrentWorkspace);
+    for (const session of sessions) {
+      const button = el('button', `history-item${session.id === state.session.id ? ' selected' : ''}`);
+      button.type = 'button';
+      const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : '';
+      button.append(el('strong', undefined, session.title || 'New chat'), el('small', undefined, when));
+      button.addEventListener('click', () => {
+        state.historyOpen = false;
+        renderHistoryMenu();
+        clearFeed(false);
+        post({ type: 'openSession', sessionId: session.id });
+      });
+      button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'local', session.id));
+      if (deletable) {
+        const row = el('div', 'session-row');
+        const remove = el('button', 'text-button', 'Delete') as HTMLButtonElement;
+        remove.type = 'button';
+        remove.addEventListener('click', () => post({ type: 'deleteSession', sessionId: session.id }));
+        row.append(button, remove);
+        items.appendChild(row);
+      } else {
+        items.appendChild(button);
+      }
+    }
+  }
+}
+
+function normalizeWorkspaceLocation(location: string): string {
+  return location.trim().replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function appendCosmosSessionGroups(container: HTMLElement): void {
+  if (!state.cosmos.agents.length) {
+    container.appendChild(el('div', 'usage-note', 'No Cosmos chats found. Refresh Cosmos to load your sessions.'));
+    return;
+  }
+  const groups = new Map<string, typeof state.cosmos.agents>();
+  for (const agent of state.cosmos.agents) {
+    const location = agent.location?.trim() || 'No file location';
+    const group = groups.get(location) ?? [];
+    group.push(agent);
+    groups.set(location, group);
+  }
+  for (const [location, agents] of groups) {
+    const items = createSessionLocationGroup(container, location, agents.length);
+    for (const agent of agents) {
+      const button = el('button', `history-item${agent.id === state.cosmos.agentId ? ' selected' : ''}`);
+      button.type = 'button';
+      const updated = agent.updatedAt && Number.isFinite(Date.parse(agent.updatedAt))
+        ? new Date(agent.updatedAt).toLocaleString()
+        : agent.updatedAt || 'Cosmos';
+      button.append(el('strong', undefined, agent.name || 'Cosmos chat'), el('small', undefined, updated));
+      button.addEventListener('click', () => {
+        state.historyOpen = false;
+        renderHistoryMenu();
+        post({ type: 'openCosmosSession', agentId: agent.id });
+      });
+      button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'cosmos', agent.id));
+      items.appendChild(button);
+    }
+  }
+}
+
 function renderHistoryMenu(): void {
   const popover = document.getElementById('history-popover');
   if (!popover) {
@@ -1915,41 +2544,72 @@ function renderHistoryMenu(): void {
   if (!state.historyOpen) {
     return;
   }
-  popover.appendChild(el('div', 'usage-kicker', 'Local'));
-  if (!state.sessions.length) {
-    popover.appendChild(el('div', 'usage-note', 'Saved chats appear here after the first message.'));
+  if (state.surface === 'cosmos') {
+    popover.appendChild(el('div', 'usage-kicker', `Cosmos · ${state.cosmos.agents.length}`));
+    appendCosmosSessionGroups(popover);
+  } else {
+    popover.appendChild(el('div', 'usage-kicker', `Local · ${state.sessions.length}`));
+    appendLocalSessionGroups(popover);
   }
-  for (const session of state.sessions) {
-    const button = el('button', `history-item${session.id === state.session.id ? ' selected' : ''}`);
-    button.type = 'button';
-    const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : '';
-    button.append(el('strong', undefined, session.title || 'New chat'), el('small', undefined, when));
-    button.addEventListener('click', () => {
-      state.historyOpen = false;
-      renderHistoryMenu();
-      clearFeed(false);
-      post({ type: 'openSession', sessionId: session.id });
+  popover.appendChild(
+    el(
+      'div',
+      'usage-note',
+      state.surface === 'cosmos'
+        ? 'Right-click a Cosmos chat to bring it local.'
+        : 'Right-click a local chat to push it to Cosmos.',
+    ),
+  );
+}
+
+function renderBackgroundTasks(): void {
+  const actions = document.querySelector<HTMLElement>('.header-actions');
+  const button = document.getElementById('background-tasks-button') as HTMLButtonElement | null;
+  if (!actions || !button) return;
+
+  const running = state.backgroundTasks.filter((task) => task.state === 'starting' || task.state === 'running').length;
+  button.textContent = running ? `◌ ${running}` : '◌';
+  button.title = running ? `${running} background task${running === 1 ? '' : 's'} running` : 'Background tasks';
+  button.setAttribute('aria-label', button.title);
+
+  document.getElementById('background-task-menu')?.remove();
+  if (!state.backgroundTaskMenuOpen) return;
+
+  const menu = el('div', 'background-task-menu');
+  menu.id = 'background-task-menu';
+  menu.appendChild(el('div', 'background-task-menu-title', 'Background tasks'));
+  if (!state.backgroundTasks.length) {
+    menu.appendChild(el('div', 'background-task-empty', 'No background tasks yet.'));
+  }
+  for (const task of [...state.backgroundTasks].sort((a, b) => b.updatedAt - a.updatedAt)) {
+    const row = el('div', 'background-task-row');
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.addEventListener('click', () => post({ type: 'openBackgroundSubtask', taskId: task.id }));
+    row.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        post({ type: 'openBackgroundSubtask', taskId: task.id });
+      }
     });
-    button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'local', session.id));
-    popover.appendChild(button);
+    const copy = el('span', 'background-task-copy');
+    copy.append(
+      el('strong', undefined, task.title),
+      el('small', undefined, `${task.stage || task.state} · ${task.modelLabel}`),
+    );
+    row.appendChild(copy);
+    if (task.state === 'starting' || task.state === 'running') {
+      const stop = el('button', 'background-task-stop', 'Stop') as HTMLButtonElement;
+      stop.type = 'button';
+      stop.addEventListener('click', (event) => {
+        event.stopPropagation();
+        post({ type: 'cancelBackgroundSubtask', taskId: task.id });
+      });
+      row.appendChild(stop);
+    }
+    menu.appendChild(row);
   }
-  popover.appendChild(el('div', 'usage-kicker', 'Cosmos'));
-  if (!state.cosmos.agents.length) {
-    popover.appendChild(el('div', 'usage-note', 'Cosmos chats show up here after one is created.'));
-  }
-  for (const agent of state.cosmos.agents) {
-    const button = el('button', `history-item${agent.id === state.cosmos.agentId ? ' selected' : ''}`);
-    button.type = 'button';
-    button.append(el('strong', undefined, agent.name || 'Cosmos chat'), el('small', undefined, agent.updatedAt || 'Cosmos'));
-    button.addEventListener('click', () => {
-      state.historyOpen = false;
-      renderHistoryMenu();
-      post({ type: 'openCosmosSession', agentId: agent.id });
-    });
-    button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'cosmos', agent.id));
-    popover.appendChild(button);
-  }
-  popover.appendChild(el('div', 'usage-note', 'Right-click a chat to push it to Cosmos or bring it local.'));
+  actions.appendChild(menu);
 }
 
 function showSessionHistory(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
@@ -2055,6 +2715,29 @@ function appendSelect(
   return select;
 }
 
+function syncSelectOptions(
+  select: HTMLSelectElement,
+  options: Array<{ id: string; label: string }>,
+  selected: string,
+  emptyLabel: string,
+): void {
+  const signature = JSON.stringify(options);
+  if (select.dataset.optionsSignature !== signature) {
+    const empty = document.createElement('option');
+    empty.value = '';
+    empty.textContent = emptyLabel;
+    select.replaceChildren(empty);
+    for (const option of options) {
+      const item = document.createElement('option');
+      item.value = option.id;
+      item.textContent = option.label;
+      select.appendChild(item);
+    }
+    select.dataset.optionsSignature = signature;
+  }
+  select.value = options.some((option) => option.id === selected) ? selected : '';
+}
+
 function selectWithNew(
   select: HTMLSelectElement,
   title: string,
@@ -2139,50 +2822,67 @@ function renderCosmosTarget(): void {
   if (!row) {
     return;
   }
-  row.innerHTML = '';
   const open = state.surface === 'cosmos';
   row.classList.toggle('open', open);
+  row.inert = !open;
   if (!open) {
     return;
   }
-  row.appendChild(
-    selectWithNew(
-      appendSelect(
-        state.cosmos.environments.map((environment) => ({
-          id: environment.id,
-          label: environment.name,
-        })),
-        state.cosmos.environmentId,
-        'Select environment',
-        (environmentId) => post({ type: 'setCosmosEnvironment', environmentId }),
+  if (row.dataset.initialized !== 'true') {
+    row.appendChild(
+      selectWithNew(
+        appendSelect([], '', 'Select environment', (environmentId) => {
+          state.cosmos = { ...state.cosmos, environmentId };
+          post({ type: 'setCosmosEnvironment', environmentId });
+        },
+        ),
+        'Create a Cosmos environment',
+        'createCosmosEnvironment',
       ),
-      'Create a Cosmos environment',
-      'createCosmosEnvironment',
-    ),
-  );
-  row.appendChild(
-    selectWithNew(
-      appendSelect(
-        (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
-        state.cosmos.projectId ?? '',
-        'Select location',
-        (projectId) => post({ type: 'setCosmosProject', projectId }),
+    );
+    row.appendChild(
+      selectWithNew(
+        appendSelect([], '', 'Select location', (projectId) => {
+          state.cosmos = { ...state.cosmos, projectId };
+          post({ type: 'setCosmosProject', projectId });
+        },
+        ),
+        'Create a Cosmos file location',
+        'createCosmosProject',
       ),
-      'Create a Cosmos file location',
-      'createCosmosProject',
-    ),
-  );
-  const privacy = el('label', 'cosmos-private');
-  const input = document.createElement('input');
-  input.type = 'checkbox';
-  input.checked = state.cosmos.privateSession;
-  input.title = 'Private session';
-  input.addEventListener('change', () => {
-    state.cosmos = { ...state.cosmos, privateSession: input.checked };
-    post({ type: 'setCosmosPrivate', enabled: input.checked });
-  });
-  privacy.append(document.createTextNode('Private'), input);
-  row.appendChild(privacy);
+    );
+    const privacy = el('label', 'cosmos-private');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.title = 'Private session';
+    input.addEventListener('change', () => {
+      state.cosmos = { ...state.cosmos, privateSession: input.checked };
+      post({ type: 'setCosmosPrivate', enabled: input.checked });
+    });
+    privacy.append(document.createTextNode('Private'), input);
+    row.appendChild(privacy);
+    row.dataset.initialized = 'true';
+  }
+
+  const selects = row.querySelectorAll<HTMLSelectElement>('.settings-select');
+  if (selects.length >= 2) {
+    syncSelectOptions(
+      selects[0],
+      state.cosmos.environments.map((environment) => ({ id: environment.id, label: environment.name })),
+      state.cosmos.environmentId,
+      'Select environment',
+    );
+    syncSelectOptions(
+      selects[1],
+      (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
+      state.cosmos.projectId ?? '',
+      'Select location',
+    );
+  }
+  const privacy = row.querySelector<HTMLInputElement>('.cosmos-private input');
+  if (privacy) {
+    privacy.checked = state.cosmos.privateSession;
+  }
 }
 
 function lastSnippet(): string {
@@ -2247,23 +2947,24 @@ function renderStatusCard(): void {
 function renderSurfaceChrome(): void {
   const switcher = document.getElementById('surface-switch');
   if (switcher) {
-    switcher.innerHTML = '';
-    for (const item of [
-      { id: 'local' as const, label: 'Local' },
-      { id: 'cosmos' as const, label: 'Cosmos' },
-    ]) {
-      const selected = item.id === state.surface;
-      const button = el('button', `surface-option${selected ? ' selected' : ''}`, item.label);
-      button.type = 'button';
-      button.addEventListener('click', () => {
-        if (selected) {
-          return;
-        }
-        state.surface = item.id;
-        renderSurfaceChrome();
-        post({ type: 'setSurface', surface: item.id });
-      });
-      switcher.appendChild(button);
+    if (switcher.dataset.initialized !== 'true') {
+      for (const item of [
+        { id: 'local' as const, label: 'Local' },
+        { id: 'cosmos' as const, label: 'Cosmos' },
+      ]) {
+        const button = el('button', 'surface-option', item.label) as HTMLButtonElement;
+        button.type = 'button';
+        button.dataset.surface = item.id;
+        button.addEventListener('click', () => requestSurfaceChange(item.id));
+        switcher.appendChild(button);
+      }
+      switcher.dataset.initialized = 'true';
+    }
+    for (const button of switcher.querySelectorAll<HTMLButtonElement>('.surface-option')) {
+      const selected = button.dataset.surface === state.surface;
+      button.classList.toggle('selected', selected);
+      button.setAttribute('aria-pressed', String(selected));
+      button.disabled = state.surfaceTransitioning;
     }
   }
 
@@ -2275,10 +2976,41 @@ function renderSurfaceChrome(): void {
   renderCosmosTarget();
 }
 
+function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
+  if (surface === state.surface || state.surfaceTransitioning) {
+    return;
+  }
+  state.surfaceTransitioning = true;
+  app.classList.add('surface-changing');
+  state.surface = surface;
+  renderSurfaceChrome();
+  renderChips();
+  renderHistoryMenu();
+  if (state.controlsOpen) {
+    renderControlsMenu();
+  }
+  if (app.dataset.surface === 'control') {
+    renderControl();
+  }
+  post({ type: 'setSurface', surface });
+  window.setTimeout(() => {
+    state.surfaceTransitioning = false;
+    app.classList.remove('surface-changing');
+    renderSurfaceChrome();
+  }, 180);
+}
+
 function controlCard(title: string): HTMLDetailsElement {
   const card = document.createElement('details');
   card.className = 'control-card';
-  card.open = true;
+  card.open = state.expandedControlCards.has(title);
+  card.addEventListener('toggle', () => {
+    if (card.open) {
+      state.expandedControlCards.add(title);
+    } else {
+      state.expandedControlCards.delete(title);
+    }
+  });
   const summary = document.createElement('summary');
   summary.className = 'settings-label';
   summary.textContent = title;
@@ -2287,7 +3019,7 @@ function controlCard(title: string): HTMLDetailsElement {
   card.append(summary, body);
   const appendChild = card.appendChild.bind(card);
   card.appendChild = <T extends Node>(node: T): T => {
-    if (node === summary || node === body) {
+    if ((node as Node) === summary || (node as Node) === body) {
       return appendChild(node);
     }
     return body.appendChild(node);
@@ -2487,35 +3219,31 @@ function renderControl(): void {
   newSession.type = 'button';
   newSession.addEventListener('click', () => post({ type: 'newChat' }));
   savedCard.appendChild(newSession);
-  if (!state.sessions.length) {
-    savedCard.appendChild(el('div', 'cosmos-hint', 'Saved chats appear here after the first message.'));
+  if (state.surface === 'cosmos') {
+    const refreshSessions = el('button', 'text-button', 'Refresh Cosmos sessions') as HTMLButtonElement;
+    refreshSessions.type = 'button';
+    refreshSessions.addEventListener('click', () => post({ type: 'refreshCosmos' }));
+    savedCard.appendChild(refreshSessions);
+  }
+  const appendCosmosSessions = () => {
+    savedCard.appendChild(el('div', 'usage-kicker', `Cosmos · ${state.cosmos.agents.length}`));
+    appendCosmosSessionGroups(savedCard);
+  };
+  if (state.surface === 'cosmos') {
+    appendCosmosSessions();
   } else {
-    for (const session of state.sessions.slice(0, 20)) {
-      const button = el('button', 'history-item');
-      button.type = 'button';
-      button.append(
-        el('strong', undefined, session.title || 'New chat'),
-        el('small', undefined, session.updatedAt ? new Date(session.updatedAt).toLocaleString() : ''),
-      );
-      button.addEventListener('click', () => post({ type: 'openSession', sessionId: session.id }));
-      button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'local', session.id));
-      const row = el('div', 'session-row');
-      const remove = el('button', 'text-button', 'Delete') as HTMLButtonElement;
-      remove.type = 'button';
-      remove.addEventListener('click', () => post({ type: 'deleteSession', sessionId: session.id }));
-      row.append(button, remove);
-      savedCard.appendChild(row);
-    }
+    savedCard.appendChild(el('div', 'usage-kicker', `Local · ${state.sessions.length}`));
+    appendLocalSessionGroups(savedCard, true);
   }
-  for (const agent of state.cosmos.agents.slice(0, 20)) {
-    const button = el('button', 'history-item');
-    button.type = 'button';
-    button.append(el('strong', undefined, agent.name || 'Cosmos chat'), el('small', undefined, 'Cosmos'));
-    button.addEventListener('click', () => post({ type: 'openCosmosSession', agentId: agent.id }));
-    button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'cosmos', agent.id));
-    savedCard.appendChild(button);
-  }
-  savedCard.appendChild(el('div', 'cosmos-hint', 'Right-click a local chat to push it to Cosmos, or a Cosmos chat to bring it local.'));
+  savedCard.appendChild(
+    el(
+      'div',
+      'cosmos-hint',
+      state.surface === 'local'
+        ? 'Right-click a local chat to push it to Cosmos.'
+        : 'Right-click a Cosmos chat to bring it local.',
+    ),
+  );
   scroll.appendChild(savedCard);
 
   const creditCard = controlCard('CREDITS');

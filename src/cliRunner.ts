@@ -1,10 +1,19 @@
 import { spawn } from 'child_process';
+import * as fs from 'fs';
+import * as os from 'os';
+import * as path from 'path';
 import { resolveAuggiePath } from './auggiePath';
 
 export interface RunResult {
   code: number | null;
   stdout: string;
   stderr: string;
+}
+
+export function auggieNoWorkspaceDirectory(): string {
+  const directory = path.join(os.tmpdir(), 'auggie-cli-no-workspace');
+  fs.mkdirSync(directory, { recursive: true });
+  return directory;
 }
 
 /**
@@ -22,7 +31,7 @@ export function runAuggie(
 
   return new Promise((resolvePromise) => {
     const child = spawn(command, commandArgs, {
-      cwd: options?.cwd,
+      cwd: options?.cwd?.trim() || auggieNoWorkspaceDirectory(),
       env: { ...process.env },
       windowsHide: true,
       shell: false,

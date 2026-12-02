@@ -39,6 +39,33 @@ export interface ModelOption {
   id: string;
   label: string;
   isDefault?: boolean;
+  provider?: string;
+  bestFor?: string;
+  costTier?: 'lower' | 'balanced' | 'higher';
+  qualityTier?: 'general' | 'strong' | 'frontier';
+  capabilities?: string[];
+  profileSource?: 'account' | 'curated' | 'inferred' | 'unknown';
+  inputPricePerMillion?: number;
+  outputPricePerMillion?: number;
+}
+
+export interface TurnModelRoute {
+  modelId: string;
+  modelLabel: string;
+  provider: string;
+  routeReason?: string;
+}
+
+export interface BackgroundSubtaskSummary {
+  id: string;
+  title: string;
+  modelLabel: string;
+  provider: string;
+  state: 'starting' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: string;
+  startedAt: number;
+  updatedAt: number;
+  summary?: string;
 }
 
 export interface AuthStateView {
@@ -72,6 +99,22 @@ export interface SavedSession {
   storagePath: string;
 }
 
+export interface AgentFileChange {
+  id: string;
+  path: string;
+  label: string;
+  kind: 'added' | 'modified' | 'deleted';
+  status: 'pending' | 'kept' | 'reverted';
+}
+
+export interface AgentChangeReview {
+  id: string;
+  turnId: string;
+  files: AgentFileChange[];
+  subtaskId?: string;
+  subtaskTitle?: string;
+}
+
 export interface CreditSummary {
   sessionCredits: number | null;
   sessionUnit: string;
@@ -101,6 +144,8 @@ export interface CosmosAgent {
   id: string;
   name: string;
   updatedAt: string;
+  projectId?: string;
+  location?: string;
 }
 
 export interface CosmosProject {
@@ -140,6 +185,15 @@ export interface PermissionOptionView {
 export type WebviewToExtensionMessage =
   | { type: 'ready' }
   | { type: 'sendPrompt'; prompt: string; attachments: ContextAttachment[] }
+  | { type: 'attachImage'; name: string; mimeType: string; dataUrl: string }
+  | { type: 'attachGitDiff' }
+  | { type: 'attachTerminal' }
+  | { type: 'attachPastSession' }
+  | { type: 'removeTemporaryAttachment'; path: string }
+  | { type: 'reviewAgentFile'; reviewId: string; fileId: string }
+  | { type: 'keepAgentFile'; reviewId: string; fileId: string }
+  | { type: 'undoAgentFile'; reviewId: string; fileId: string }
+  | { type: 'undoAgentTurn'; reviewId: string }
   | { type: 'cancelPrompt' }
   | { type: 'newChat' }
   | { type: 'setModel'; model: ModelId }
@@ -194,6 +248,8 @@ export type WebviewToExtensionMessage =
   | { type: 'openSharedBrowser'; url?: string }
   | { type: 'commentOnScreen' }
   | { type: 'deleteSession'; sessionId: string }
+  | { type: 'openBackgroundSubtask'; taskId: string }
+  | { type: 'cancelBackgroundSubtask'; taskId: string }
   | { type: 'pushChatToCosmos'; sessionId?: string }
   | { type: 'openCosmosSession'; agentId: string }
   | { type: 'openSession'; sessionId: string }
@@ -227,12 +283,15 @@ export type ExtensionToWebviewMessage =
       usage: CreditSummary;
       cosmos: CosmosSnapshot;
       sessions: SavedSession[];
+      agentChanges: AgentChangeReview[];
+      backgroundTasks: BackgroundSubtaskSummary[];
     }
   | { type: 'activeFileChanged'; activeFile: ActiveFileInfo | null }
   | { type: 'workspacesUpdated'; workspaceRoot: string | null; extraWorkspaces: string[] }
   | { type: 'attachmentAdded'; attachment: ContextAttachment }
   | { type: 'mcpUpdated'; mcpServers: McpServerStatus[] }
   | { type: 'modelsUpdated'; models: ModelOption[]; model: ModelId }
+  | { type: 'backgroundTasksUpdated'; tasks: BackgroundSubtaskSummary[] }
   | { type: 'authUpdated'; auth: AuthStateView }
   | { type: 'contextUsage'; usage: ContextUsage }
   | { type: 'usageUpdated'; usage: CreditSummary }
@@ -244,7 +303,7 @@ export type ExtensionToWebviewMessage =
   | { type: 'showStatusCard' }
   | { type: 'userEcho'; text: string }
   | { type: 'clientStatus'; ready: boolean; message?: string }
-  | { type: 'turnStart'; turnId: string }
+  | ({ type: 'turnStart'; turnId: string } & TurnModelRoute)
   | { type: 'thoughtChunk'; turnId: string; text: string }
   | { type: 'textChunk'; turnId: string; text: string }
   | {
@@ -253,6 +312,7 @@ export type ExtensionToWebviewMessage =
       toolCallId: string;
       title: string;
       filePath?: string;
+      filePaths?: string[];
       kind?: string;
     }
   | {
@@ -270,5 +330,19 @@ export type ExtensionToWebviewMessage =
       detail: string;
       options: PermissionOptionView[];
     }
-  | { type: 'turnEnd'; turnId: string }
+  | ({ type: 'turnEnd'; turnId: string } & TurnModelRoute)
+  | {
+      type: 'turnUsageUpdated';
+      turnId: string;
+      creditDelta: number | null;
+      sessionCredits: number | null;
+      unit: string;
+    }
+  | { type: 'agentChangesReady'; review: AgentChangeReview }
+  | {
+      type: 'agentChangeStatus';
+      reviewId: string;
+      fileId: string;
+      status: AgentFileChange['status'];
+    }
   | { type: 'error'; message: string };

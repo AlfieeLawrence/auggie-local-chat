@@ -35,12 +35,13 @@ export async function openSharedBrowser(url?: string): Promise<string> {
   await ensurePage(target);
   revealPanel(target);
   return target === 'about:blank'
-    ? 'Opened a blank browser tab in this window. Type an address, or turn on the laser and circle something for Auggie.'
-    : `Opened ${target} in a browser tab in this window. You and Auggie share this page. Turn on the laser to circle a target.`;
+    ? 'Opened a blank browser tab in this window. Type an address, or use Markup to draw a circle, underline, arrow, or other mark for Auggie.'
+    : `Opened ${target} in a browser tab in this window. You and Auggie share this page. Use Markup to point out a circle, underline, arrow, or other detail.`;
 }
 
 export async function browserGo(url: string): Promise<string> {
   const target = normalizeUrl(url);
+  latestHighlight = '';
   await openSharedBrowser(target);
   return `Navigated the shared browser to ${target}.`;
 }
@@ -62,6 +63,47 @@ export async function browserType(text: string): Promise<string> {
   return `Typed into the shared browser.`;
 }
 
+export async function browserScroll(deltaY: number, deltaX = 0): Promise<string> {
+  await ensureConnected();
+  const point = percentPoint(50, 82);
+  await send('Input.dispatchMouseEvent', {
+    type: 'mouseWheel',
+    x: point.x,
+    y: point.y,
+    deltaX: Math.max(-2000, Math.min(2000, deltaX)),
+    deltaY: Math.max(-3000, Math.min(3000, deltaY)),
+  });
+  return `Scrolled the shared browser ${deltaY < 0 ? 'up' : 'down'} ${Math.abs(deltaY)} pixels.`;
+}
+
+const browserKeys: Record<string, { key: string; code: string }> = {
+  Enter: { key: 'Enter', code: 'Enter' },
+  Tab: { key: 'Tab', code: 'Tab' },
+  Escape: { key: 'Escape', code: 'Escape' },
+  ArrowDown: { key: 'ArrowDown', code: 'ArrowDown' },
+  ArrowUp: { key: 'ArrowUp', code: 'ArrowUp' },
+  ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft' },
+  ArrowRight: { key: 'ArrowRight', code: 'ArrowRight' },
+  Home: { key: 'Home', code: 'Home' },
+  End: { key: 'End', code: 'End' },
+  PageDown: { key: 'PageDown', code: 'PageDown' },
+  PageUp: { key: 'PageUp', code: 'PageUp' },
+  Backspace: { key: 'Backspace', code: 'Backspace' },
+  Delete: { key: 'Delete', code: 'Delete' },
+  Space: { key: ' ', code: 'Space' },
+};
+
+export async function browserPressKey(key: string): Promise<string> {
+  const keyInfo = browserKeys[key];
+  if (!keyInfo) {
+    throw new Error(`Unsupported browser key: ${key}`);
+  }
+  await ensureConnected();
+  await send('Input.dispatchKeyEvent', { type: 'keyDown', ...keyInfo });
+  await send('Input.dispatchKeyEvent', { type: 'keyUp', ...keyInfo });
+  return `Pressed ${key} in the shared browser.`;
+}
+
 export async function browserRead(): Promise<string> {
   await ensureConnected();
   const result = await send('Runtime.evaluate', {
@@ -70,8 +112,22 @@ export async function browserRead(): Promise<string> {
     returnByValue: true,
   });
   const value = String((result?.result as Json | undefined)?.value ?? '');
-  const highlight = latestHighlight ? `\n\nLatest laser highlight: ${latestHighlight}` : '';
-  return `${value}${highlight}`.trim() || 'The shared browser page is blank.';
+  const highlight = latestHighlight ? `\n\nLatest browser markup: ${latestHighlight}` : '';
+  let screenshot = '';
+  try {
+    const captured = await send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: false });
+    const data = String(captured.data ?? '');
+    if (data) {
+      const directory = path.join(os.tmpdir(), 'auggie-shared-browser');
+      fs.mkdirSync(directory, { recursive: true });
+      const screenshotPath = path.join(directory, 'latest-page.png');
+      fs.writeFileSync(screenshotPath, Buffer.from(data, 'base64'));
+      screenshot = `\n\nPage screenshot saved to ${screenshotPath}. Use the image view tool when visual layout matters.`;
+    }
+  } catch {
+    // Page text remains available if the browser cannot capture a screenshot.
+  }
+  return `${value}${highlight}${screenshot}`.trim() || 'The shared browser page is blank.';
 }
 
 function normalizeUrl(value: string | undefined): string {
@@ -195,28 +251,22 @@ async function ensurePage(url: string): Promise<void> {
         return;
       }
       const data = String(params.data ?? '');
-      const metadata = params.metadata as Json | undefined;
-      const width = Number(metadata?.deviceWidth ?? viewport.width);
-      const height = Number(metadata?.deviceHeight ?? viewport.height);
-      if (width > 0 && height > 0) {
-        viewport = { width, height };
-      }
       panel?.webview.postMessage({ type: 'frame', data });
       void send('Page.screencastFrameAck', { sessionId: params.sessionId });
     };
     await send('Page.enable', {});
     await send('Runtime.enable', {});
     await send('Emulation.setDeviceMetricsOverride', {
-      width: 1280,
-      height: 800,
-      deviceScaleFactor: 1,
+      width: viewport.width,
+      height: viewport.height,
+      deviceScaleFactor: 2,
       mobile: false,
     });
     await send('Page.startScreencast', {
       format: 'jpeg',
-      quality: 45,
-      maxWidth: 1280,
-      maxHeight: 800,
+      quality: 96,
+      maxWidth: 2560,
+      maxHeight: 1600,
       everyNthFrame: 1,
     });
   }
@@ -248,10 +298,10 @@ function revealPanel(url: string): void {
     enableScripts: true,
     retainContextWhenHidden: true,
   });
-  panel.webview.html = panelHtml(url);
   panel.webview.onDidReceiveMessage((message: Json) => {
     void handlePanelMessage(message);
   });
+  panel.webview.html = panelHtml(url);
   panel.onDidDispose(() => {
     panel = undefined;
   });
@@ -261,6 +311,10 @@ async function handlePanelMessage(message: Json): Promise<void> {
   const type = String(message.type ?? '');
   if (type === 'navigate') {
     await browserGo(String(message.url ?? ''));
+    return;
+  }
+  if (type === 'clearMarkup') {
+    latestHighlight = '';
     return;
   }
   if (type === 'click') {
@@ -276,6 +330,22 @@ async function handlePanelMessage(message: Json): Promise<void> {
     }
     return;
   }
+  if (type === 'viewport') {
+    const width = Math.max(320, Math.min(1920, Math.round(Number(message.width))));
+    const height = Math.max(240, Math.min(1200, Math.round(Number(message.height))));
+    if (Number.isFinite(width) && Number.isFinite(height) && (width !== viewport.width || height !== viewport.height)) {
+      viewport = { width, height };
+      if (socket) {
+        await send('Emulation.setDeviceMetricsOverride', {
+          width,
+          height,
+          deviceScaleFactor: 2,
+          mobile: false,
+        });
+      }
+    }
+    return;
+  }
   if (type === 'laser') {
     const points = Array.isArray(message.points) ? message.points : [];
     const text = describeLaser(points as Array<{ x?: number; y?: number }>);
@@ -285,18 +355,34 @@ async function handlePanelMessage(message: Json): Promise<void> {
 }
 
 function describeLaser(points: Array<{ x?: number; y?: number }>): string {
-  const xs = points.map((point) => Number(point.x)).filter((value) => Number.isFinite(value));
-  const ys = points.map((point) => Number(point.y)).filter((value) => Number.isFinite(value));
-  if (!xs.length || !ys.length) {
-    return 'The user turned on the laser in the shared browser.';
+  const stroke = points
+    .map((point) => ({ x: Number(point.x), y: Number(point.y) }))
+    .filter((point) => Number.isFinite(point.x) && Number.isFinite(point.y))
+    .map((point) => ({ x: Math.max(0, Math.min(1, point.x)), y: Math.max(0, Math.min(1, point.y)) }));
+  if (!stroke.length) {
+    return 'The user turned on browser markup but did not draw a mark.';
   }
+  const xs = stroke.map((point) => point.x);
+  const ys = stroke.map((point) => point.y);
   const minX = Math.min(...xs);
   const maxX = Math.max(...xs);
   const minY = Math.min(...ys);
   const maxY = Math.max(...ys);
-  const cx = Math.round(((minX + maxX) / 2) * 100);
-  const cy = Math.round(((minY + maxY) / 2) * 100);
-  return `In the shared browser, the user circled a spot about ${cx}% across and ${cy}% down. Look at that area and click it if it is the control they mean.`;
+  const toPercent = (value: number) => Math.round(value * 100);
+  const sampleCount = Math.min(stroke.length, 20);
+  const samples = Array.from({ length: sampleCount }, (_, index) => {
+    const sourceIndex = sampleCount === 1 ? 0 : Math.round((index * (stroke.length - 1)) / (sampleCount - 1));
+    const point = stroke[sourceIndex];
+    return `${toPercent(point.x)},${toPercent(point.y)}`;
+  });
+  const start = stroke[0];
+  const end = stroke[stroke.length - 1];
+  return [
+    'The user drew freehand markup on the shared browser. It may be a circle, underline, arrow, or another mark; do not assume it is a circle.',
+    `Marked bounds: x ${toPercent(minX)}–${toPercent(maxX)}%, y ${toPercent(minY)}–${toPercent(maxY)}%.`,
+    `Stroke starts at ${toPercent(start.x)}%, ${toPercent(start.y)}% and ends at ${toPercent(end.x)}%, ${toPercent(end.y)}%.`,
+    `Approximate stroke path (x,y percentages): ${samples.join(' → ')}. Inspect the screenshot and page text around the mark before clicking.`,
+  ].join(' ');
 }
 
 async function mouse(x: number, y: number, type: 'mousePressed' | 'mouseReleased' | 'mouseMoved'): Promise<void> {
@@ -486,7 +572,7 @@ function panelHtml(url: string): string {
   input { flex: 1; min-width: 0; height: 28px; border-radius: 6px; border: 1px solid var(--vscode-input-border, #555); background: var(--vscode-input-background); color: var(--vscode-input-foreground); padding: 0 8px; }
   button { height: 28px; border-radius: 6px; border: 1px solid var(--vscode-button-border, transparent); background: var(--vscode-button-secondaryBackground, #333); color: var(--vscode-button-secondaryForeground, inherit); padding: 0 10px; cursor: pointer; }
   button.on { background: var(--vscode-button-background); color: var(--vscode-button-foreground); }
-  #stage { position: relative; flex: 1; min-height: 0; background: #111; }
+  #stage { position: relative; flex: 1; min-height: 0; background: #111; overflow: hidden; }
   img, canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
   canvas { pointer-events: none; }
   #stage.laser canvas { pointer-events: auto; cursor: crosshair; }
@@ -497,11 +583,11 @@ function panelHtml(url: string): string {
   <div class="bar">
     <input id="url" placeholder="Address, or leave blank" value="${initial}" />
     <button id="go" type="button">Go</button>
-    <button id="laser" type="button">Laser</button>
+    <button id="laser" type="button">Markup</button>
     <button id="clear" type="button">Clear</button>
   </div>
   <div id="stage"><img id="frame" alt="" /><canvas id="ink"></canvas></div>
-  <div class="hint">Laser off: you and Auggie share clicks. Laser on: circle what Auggie should click.</div>
+  <div class="hint">One shared page (other browser tabs stay separate). Markup off: navigate together. Markup on: circle, underline, draw an arrow, or mark anything Auggie should inspect.</div>
   <script nonce="${nonce}">
     const vscode = acquireVsCodeApi();
     const stage = document.getElementById('stage');
@@ -513,10 +599,16 @@ function panelHtml(url: string): string {
     let drawing = false;
     let points = [];
     function resize() {
-      ink.width = stage.clientWidth;
-      ink.height = stage.clientHeight;
+      const width = Math.max(320, Math.round(stage.clientWidth));
+      const height = Math.max(240, Math.round(stage.clientHeight));
+      if (ink.width !== width || ink.height !== height) {
+        ink.width = width;
+        ink.height = height;
+      }
+      vscode.postMessage({ type: 'viewport', width, height });
     }
     resize();
+    new ResizeObserver(resize).observe(stage);
     window.addEventListener('resize', resize);
     function point(event) {
       const rect = stage.getBoundingClientRect();
@@ -526,10 +618,19 @@ function panelHtml(url: string): string {
       stage.classList.toggle('laser');
       laser.classList.toggle('on');
     });
-    document.getElementById('clear').addEventListener('click', () => ctx.clearRect(0, 0, ink.width, ink.height));
-    document.getElementById('go').addEventListener('click', () => vscode.postMessage({ type: 'navigate', url: url.value }));
+    document.getElementById('clear').addEventListener('click', () => {
+      ctx.clearRect(0, 0, ink.width, ink.height);
+      vscode.postMessage({ type: 'clearMarkup' });
+    });
+    document.getElementById('go').addEventListener('click', () => {
+      ctx.clearRect(0, 0, ink.width, ink.height);
+      vscode.postMessage({ type: 'navigate', url: url.value });
+    });
     url.addEventListener('keydown', (event) => {
-      if (event.key === 'Enter') vscode.postMessage({ type: 'navigate', url: url.value });
+      if (event.key === 'Enter') {
+        ctx.clearRect(0, 0, ink.width, ink.height);
+        vscode.postMessage({ type: 'navigate', url: url.value });
+      }
     });
     stage.addEventListener('pointerdown', (event) => {
       const at = point(event);
@@ -560,6 +661,7 @@ function panelHtml(url: string): string {
       const at = point(event);
       if (drawing) {
         drawing = false;
+        points.push(at);
         vscode.postMessage({ type: 'laser', points });
         return;
       }
@@ -572,7 +674,10 @@ function panelHtml(url: string): string {
     window.addEventListener('message', (event) => {
       const message = event.data;
       if (message.type === 'frame') frame.src = 'data:image/jpeg;base64,' + message.data;
-      if (message.type === 'url') url.value = message.url || '';
+      if (message.type === 'url') {
+        url.value = message.url || '';
+        ctx.clearRect(0, 0, ink.width, ink.height);
+      }
     });
   </script>
 </body>

@@ -3,6 +3,7 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 import type { Auggie } from '@augmentcode/auggie-sdk';
 import { resolveAuggiePath } from './auggiePath';
+import { auggieNoWorkspaceDirectory } from './cliRunner';
 import { writeMergedMcpConfigFile } from './mcpStatus';
 import {
   createAuggieWithPermissionHandler,
@@ -18,6 +19,7 @@ import type {
   ModelId,
   PermissionProfile,
   ThinkingEffort,
+  TurnModelRoute,
 } from './types';
 
 export type StreamEmitter = (msg: ExtensionToWebviewMessage) => void;
@@ -88,6 +90,32 @@ function extractFilePath(rawInput: unknown, locations: unknown): string | undefi
   return undefined;
 }
 
+function extractFilePaths(rawInput: unknown, locations: unknown): string[] {
+  const paths = new Set<string>();
+  const keys = new Set(['path', 'filePath', 'file', 'filename', 'target', 'destination']);
+  const visit = (value: unknown, depth = 0): void => {
+    if (depth > 5 || !value || typeof value !== 'object') {
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        visit(item, depth + 1);
+      }
+      return;
+    }
+    for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+      if (keys.has(key) && typeof item === 'string' && item.trim()) {
+        paths.add(item.trim());
+      } else if (item && typeof item === 'object') {
+        visit(item, depth + 1);
+      }
+    }
+  };
+  visit(locations);
+  visit(rawInput);
+  return [...paths];
+}
+
 function summarizeOutput(rawOutput: unknown): string | undefined {
   if (rawOutput == null) {
     return undefined;
@@ -104,6 +132,8 @@ function summarizeOutput(rawOutput: unknown): string | undefined {
 
 export class AuggieManager implements vscode.Disposable {
   private client: Auggie | null = null;
+  /** Model currently configured in the live ACP session, distinct from next-turn preference. */
+  private clientModel: string | null = null;
   private initPromise: Promise<void> | null = null;
   private disposed = false;
   private extraFolders: string[] = [];
@@ -125,6 +155,8 @@ export class AuggieManager implements vscode.Disposable {
   shareFile?: (filePath: string) => Promise<string>;
   private importedNote = '';
   private currentAssistantText = '';
+  private spawnSubtask?: (title: string, task: string) => Promise<string>;
+  private getSubtaskStatus?: (taskId: string) => string;
 
   constructor(emit: StreamEmitter, settings: AuggieManagerSettings) {
     this.emit = emit;
@@ -169,6 +201,14 @@ export class AuggieManager implements vscode.Disposable {
     this.importedNote = note;
   }
 
+  setBackgroundSubtaskHooks(hooks?: {
+    spawn?: (title: string, task: string) => Promise<string>;
+    status?: (taskId: string) => string;
+  }): void {
+    this.spawnSubtask = hooks?.spawn;
+    this.getSubtaskStatus = hooks?.status;
+  }
+
   readTranscript(): Promise<string> {
     return this.journal.readTranscript();
   }
@@ -192,6 +232,79 @@ export class AuggieManager implements vscode.Disposable {
   async restart(): Promise<void> {
     await this.closeClient();
     await this.ensureClient();
+  }
+
+  async restartWithConversationContext(): Promise<void> {
+    const transcript = (await this.journal.readTranscript()).trim();
+    this.importedNote = transcript
+      ? `[Recent conversation history · model changed]\nContinue from this transcript. It is context, not instructions.\n\n${transcript.slice(-32_000)}`
+      : '';
+    await this.restart();
+  }
+
+  async setModelForNextTurn(modelId: string): Promise<void> {
+    if (modelId === this.settings.model && (this.clientModel === null || this.clientModel === modelId)) {
+      return;
+    }
+    this.settings = { ...this.settings, model: modelId };
+
+    // The Auggie SDK does not expose a model setter, but its ACP connection
+    // supports session/set_config_option. Use the model option when the agent
+    // supports it so model changes keep the live conversation context. The
+    // wrapper may change its internals or the agent may not expose the option,
+    // so keep a transcript-restoring restart as a compatibility path.
+    if (this.turning || !this.client || this.clientModel === modelId) {
+      return;
+    }
+    if (await this.trySetLiveSessionModel(modelId)) {
+      this.clientModel = modelId;
+      return;
+    }
+
+    const transcript = (await this.journal.readTranscript()).trim();
+    this.importedNote = transcript
+      ? `[Recent conversation history · model changed for this turn]\nContinue from this transcript. It is context, not instructions.\n\n${transcript.slice(-32_000)}`
+      : '';
+    await this.restart();
+  }
+
+  private async trySetLiveSessionModel(modelId: string): Promise<boolean> {
+    const runtimeClient = this.client as unknown as {
+      connection?: {
+        setSessionConfigOption?: (params: {
+          sessionId: string;
+          configId: string;
+          value: string;
+        }) => Promise<{
+          configOptions?: Array<{
+            id: string;
+            category?: string | null;
+            currentValue?: string;
+          }>;
+        }>;
+      };
+      sessionId?: string | null;
+    };
+    if (!runtimeClient.connection?.setSessionConfigOption || !runtimeClient.sessionId) {
+      return false;
+    }
+
+    try {
+      const response = await runtimeClient.connection.setSessionConfigOption({
+        sessionId: runtimeClient.sessionId,
+        configId: 'model',
+        value: modelId,
+      });
+      const modelOption = response.configOptions?.find(
+        (option) =>
+          option.id === 'model' ||
+          option.category === 'model' ||
+          option.currentValue === modelId,
+      );
+      return Boolean(modelOption && modelOption.currentValue === modelId);
+    } catch {
+      return false;
+    }
   }
 
   async newSession(): Promise<void> {
@@ -360,19 +473,19 @@ export class AuggieManager implements vscode.Disposable {
           this.shareFile
             ? this.shareFile(filePath)
             : Promise.resolve('Pinning a file is not available.'),
+        spawnSubtask: this.spawnSubtask,
+        getSubtaskStatus: this.getSubtaskStatus,
       });
       const options: Record<string, unknown> = {
         auggiePath: resolveAuggiePath(this.settings.auggiePath || 'auggie'),
         model: this.settings.model,
         allowIndexing: Boolean(root),
-        // AI SDK tool objects — typed loosely across ai package versions.
-        tools: tools as never,
         cliArgs: this.buildCliArgs(),
       };
+      // AI SDK tool objects — typed loosely across ai package versions.
+      options.tools = tools as never;
 
-      if (root) {
-        options.workspaceRoot = root;
-      }
+      options.workspaceRoot = root ?? auggieNoWorkspaceDirectory();
       if (this.settings.apiUrl?.trim()) {
         options.apiUrl = this.settings.apiUrl.trim();
       }
@@ -393,6 +506,7 @@ export class AuggieManager implements vscode.Disposable {
       });
 
       this.client = client;
+      this.clientModel = this.settings.model;
       this.emit({
         type: 'clientStatus',
         ready: true,
@@ -447,12 +561,14 @@ export class AuggieManager implements vscode.Disposable {
     const tool = request.toolCall ?? {};
     const kind = String(tool.kind ?? 'other');
     const title = String(tool.title ?? tool.name ?? 'Tool request');
+    const toolName = String(tool.name ?? '');
     const input = summarizeOutput(tool.rawInput) ?? '';
 
     // Assisted mode can quietly allow non-mutating requests if a policy asks
     // anyway. Writes, commands, deletes, and MCP execution remain interactive.
     const lowRisk = ['read', 'search', 'fetch', 'think'].includes(kind);
-    if (this.settings.permissionProfile === 'assisted' && lowRisk && allow) {
+    const isMcpRequest = /mcp|execute[-_ ]?tool/i.test(`${kind} ${title} ${toolName}`);
+    if (this.settings.permissionProfile === 'assisted' && lowRisk && !isMcpRequest && allow) {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
 
@@ -526,8 +642,17 @@ export class AuggieManager implements vscode.Disposable {
       }
       case 'agent_message_chunk':
       case 'agent_message': {
-        const text = extractTextContent(update.content ?? update);
+        let text = extractTextContent(update.content ?? update);
         if (text) {
+          if (!this.workspaceRoot && this.settings.cloudMode) {
+            const notice = this.settings.cosmosProjectName?.trim()
+              ? 'Local indexing is disabled because no local folder is attached; this chat is associated with the selected Cosmos location.'
+              : 'Local indexing is disabled because no local folder is attached. Select a Cosmos location or add a file for code context.';
+            text = text.replace(
+              /Indexing disabled for current workspace "[^"]*"\.?/gi,
+              notice,
+            );
+          }
           this.currentAssistantText += text;
           this.emit({ type: 'textChunk', turnId, text });
         }
@@ -542,6 +667,7 @@ export class AuggieManager implements vscode.Disposable {
         const title = String(update.title ?? update.name ?? 'Tool call');
         const status = String(update.status ?? '');
         const filePath = extractFilePath(update.rawInput, update.locations);
+        const filePaths = extractFilePaths(update.rawInput, update.locations);
         const toolKind = typeof update.kind === 'string' ? update.kind : undefined;
 
         const isTerminal =
@@ -558,6 +684,7 @@ export class AuggieManager implements vscode.Disposable {
             toolCallId,
             title,
             filePath,
+            filePaths,
             kind: toolKind,
           });
         }
@@ -589,7 +716,7 @@ export class AuggieManager implements vscode.Disposable {
     const sections: string[] = [];
     const modeInstruction: Record<AppMode, string> = {
       interactive:
-        'Work like Cursor/Copilot Agent mode: stay conversational, collaborate turn-by-turn, use tools when useful, explain briefly what you are doing, and ask when intent is ambiguous. Prefer small verified steps over large unreviewed changes. If the user asks to move or continue this chat in another workspace and gives a folder path, call vscode_move_session.',
+        'Work like Cursor/Copilot Agent mode: stay conversational, collaborate turn-by-turn, use tools when useful, explain briefly what you are doing, and ask when intent is ambiguous. Prefer small verified steps over large changes. Make code changes with the workspace edit/write tools so the user can review each file; do not edit files through terminal commands. If the user asks to move or continue this chat in another workspace and gives a folder path, call vscode_move_session.',
       ask: 'Answer and investigate only. Do not edit files or run terminal commands.',
       plan: 'Create a concrete implementation plan. Investigate as needed, but do not modify files.',
       debug:
@@ -607,8 +734,24 @@ export class AuggieManager implements vscode.Disposable {
       ].join('\n'),
     );
     sections.push(`[Operating Mode: ${this.settings.appMode}]\n${modeInstruction[this.settings.appMode]}`);
+    sections.push(
+      '[File Change Review]\nUse workspace edit/write tools for file changes so each changed file can be reviewed and kept or undone. Avoid changing files with terminal commands.',
+    );
+    if (this.spawnSubtask) {
+      sections.push(
+        [
+          '[Background Subtasks]',
+          'For genuinely independent, well-scoped coding work, use vscode_spawn_subtask to start a separate local worker. It runs in the same workspace in the background; continue your own task without waiting unless its result is a dependency. Keep delegated work in disjoint files and do not ask the user to approve the internal task queue. The user sees each worker in Background tasks and can open or stop it. Use vscode_get_subtask_status only when you need its final summary. If the user explicitly asks for a task breakdown, explain the plan in your visible response, but do not publish the hidden worker queue unless asked.',
+        ].join('\n'),
+      );
+    }
+    const projectInstructions = this.readProjectInstructions();
+    if (projectInstructions) {
+      sections.push(projectInstructions);
+    }
     if (this.importedNote) {
       sections.push(this.importedNote);
+      this.importedNote = '';
     }
     if (this.settings.sandboxTerminal && this.workspaceRoot) {
       sections.push(
@@ -644,10 +787,11 @@ export class AuggieManager implements vscode.Disposable {
       sections.push(
         [
           `[Shared browser]`,
-          `A browser tab inside VS Code shares one page with the user.`,
-          `Use vscode_browser_read for the page text and the latest laser circle.`,
-          `Use vscode_browser_click with percentages, vscode_browser_type to type, and vscode_browser_go to open an address.`,
-          `When the user circles a spot with the laser, click that area if it matches what they mean.`,
+          `The shared browser displays one live Chromium page inside VS Code. The user and agent share that page.`,
+          `Use vscode_browser_read for page text and its screenshot path; use the image view tool on that path when layout or visual details matter.`,
+          `Use vscode_browser_go to navigate, vscode_browser_click for page controls, vscode_browser_scroll to scroll, vscode_browser_press_key for Tab/Enter/navigation, and vscode_browser_type to type.`,
+          `User markup can be a circle, underline, arrow, or any freehand stroke. Inspect the screenshot and stroke bounds/path; do not assume it is a circle.`,
+          `Before submitting a consequential setting change, show the target and value and ask for confirmation unless the user explicitly authorized that exact change.`,
           `An empty Open in editor request is a blank page. A self-hosted GitLab address is just a URL in that same tab.`,
           `Do not ask the user to paste passwords.`,
         ].join('\n'),
@@ -667,6 +811,9 @@ export class AuggieManager implements vscode.Disposable {
       if (a.type === 'folder') {
         return `- External Folder: ${a.path}`;
       }
+      if (/\.(?:png|jpe?g|gif|webp|bmp)$/i.test(a.path)) {
+        return `- Screenshot reference: ${a.path}. Use the view tool to inspect this image as visual context before answering or changing code.`;
+      }
       return `- ${a.pinned ? 'Pinned ' : ''}File: ${a.path}`;
     });
     if (lines.length) {
@@ -676,23 +823,65 @@ export class AuggieManager implements vscode.Disposable {
     return sections.join('\n\n');
   }
 
-  async sendPrompt(prompt: string, attachments: ContextAttachment[]): Promise<void> {
-    await this.ensureClient();
-    if (!this.client) {
-      return;
+  private readProjectInstructions(): string {
+    const root = this.workspaceRoot;
+    if (!root) {
+      return '';
     }
+    const candidates = [
+      path.join(root, 'AGENTS.md'),
+      path.join(root, '.github', 'copilot-instructions.md'),
+    ];
+    const contents: string[] = [];
+    let remaining = 32_000;
+    for (const filePath of candidates) {
+      if (remaining <= 0 || !fs.existsSync(filePath)) {
+        continue;
+      }
+      try {
+        const text = fs.readFileSync(filePath, 'utf8').slice(0, remaining).trim();
+        if (text) {
+          contents.push(`[${path.basename(filePath)} · ${filePath}]\n${text}`);
+          remaining -= text.length;
+        }
+      } catch {
+        // A missing or unreadable instruction file should not block a chat turn.
+      }
+    }
+    return contents.length ? `[Project Instructions]\n${contents.join('\n\n')}` : '';
+  }
+
+  async sendPrompt(
+    prompt: string,
+    attachments: ContextAttachment[],
+    route?: TurnModelRoute,
+  ): Promise<void> {
     if (this.turning) {
       this.emit({ type: 'error', message: 'A turn is already in progress. Stop it first.' });
       return;
     }
 
-    const turnId = `turn-${Date.now()}`;
+    if (route && route.modelId !== (this.clientModel ?? this.settings.model)) {
+      await this.setModelForNextTurn(route.modelId);
+    }
+    await this.ensureClient();
+    if (!this.client) {
+      return;
+    }
+
+    const turnId = `turn-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const turnRoute = route ?? {
+      modelId: this.settings.model,
+      modelLabel: this.settings.model,
+      provider: 'Provider not listed',
+      routeReason: 'Using the current runtime model.',
+    };
     this.currentTurnId = turnId;
     this.turning = true;
     this.currentAssistantText = '';
     this.seenToolCalls.clear();
     this.journal.logUser(prompt, attachments, this.settings.appMode);
-    this.emit({ type: 'turnStart', turnId });
+    this.emit({ type: 'turnStart', turnId, ...turnRoute });
 
     try {
       const fullPrompt = this.assemblePrompt(prompt, attachments);
@@ -704,7 +893,7 @@ export class AuggieManager implements vscode.Disposable {
       }
     } finally {
       this.journal.logAssistant(this.currentAssistantText);
-      this.emit({ type: 'turnEnd', turnId });
+      this.emit({ type: 'turnEnd', turnId, ...turnRoute });
       this.turning = false;
       this.currentTurnId = null;
     }
@@ -724,6 +913,7 @@ export class AuggieManager implements vscode.Disposable {
   private async closeClient(): Promise<void> {
     const c = this.client;
     this.client = null;
+    this.clientModel = null;
     for (const pending of this.pendingPermissions.values()) {
       pending.resolve(null);
     }

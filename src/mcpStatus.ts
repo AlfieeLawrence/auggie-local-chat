@@ -281,7 +281,7 @@ export function writeMergedMcpConfigFile(
 
 export function getCosmosConnectorsUrl(baseUrl: string): string {
   const trimmed = baseUrl.replace(/\/+$/, '');
-  return `${trimmed}/settings/connectors`;
+  return `${trimmed}/connector`;
 }
 
 export function getCosmosHomeUrl(baseUrl: string): string {

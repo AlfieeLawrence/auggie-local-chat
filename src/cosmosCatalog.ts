@@ -166,10 +166,10 @@ function cosmosSlug(name: string): string {
 export async function createCosmosProject(options: {
   auggiePath: string;
   name: string;
-}): Promise<{ id: string; name: string; detail: string }> {
+}): Promise<{ id: string; name: string; detail: string; success: boolean }> {
   const name = cosmosDisplayName(options.name);
   if (!name) {
-    return { id: '', name: '', detail: 'Use a short name without quotes or line breaks.' };
+    return { id: '', name: '', detail: 'Use a short name without quotes or line breaks.', success: false };
   }
   const result = await runAuggie(['cloud', 'project', 'create', name, '--json'], {
     auggiePath: options.auggiePath,
@@ -180,18 +180,18 @@ export async function createCosmosProject(options: {
   const id = String(parsed?.projectId ?? nested?.projectId ?? parsed?.id ?? '').trim();
   const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 400);
   if (result.code !== 0) {
-    return { id: '', name, detail: detail || `Could not create ${name}.` };
+    return { id: '', name, detail: detail || `Could not create ${name}.`, success: false };
   }
-  return { id, name, detail: detail || `Created file location ${name}.` };
+  return { id, name, detail: detail || `Created file location ${name}.`, success: true };
 }
 
 export async function createCosmosEnvironment(options: {
   auggiePath: string;
   name: string;
-}): Promise<{ name: string; detail: string }> {
+}): Promise<{ name: string; detail: string; success: boolean }> {
   const displayName = cosmosDisplayName(options.name);
   if (!displayName) {
-    return { name: '', detail: 'Use a short name without quotes or line breaks.' };
+    return { name: '', detail: 'Use a short name without quotes or line breaks.', success: false };
   }
   const slug = cosmosSlug(displayName);
   const yaml = [
@@ -219,9 +219,9 @@ export async function createCosmosEnvironment(options: {
     });
     const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 500);
     if (result.code !== 0) {
-      return { name: displayName, detail: detail || `Could not create ${displayName}.` };
+      return { name: displayName, detail: detail || `Could not create ${displayName}.`, success: false };
     }
-    return { name: displayName, detail: detail || `Created environment ${displayName}.` };
+    return { name: displayName, detail: detail || `Created environment ${displayName}.`, success: true };
   } finally {
     fs.rmSync(file, { force: true });
   }
@@ -293,14 +293,19 @@ export async function attachAgentToProject(options: {
 }
 
 export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[]> {
-  const result = await runAuggie(['cloud', 'session', 'list', '--json', '--limit', '20'], {
-    auggiePath,
-    timeoutMs: 30000,
-  });
+  // The CLI supports up to 500 sessions. A 20-item cap made Cosmos history
+  // look like a local-only list for accounts with longer histories.
+  const result = await runAuggie(
+    ['cloud', 'session', 'list', '--json', '--limit', '500', '--include-archived'],
+    { auggiePath, timeoutMs: 60000 },
+  );
   const parsed = parseJson(result.stdout);
   const rows = Array.isArray(parsed)
     ? parsed
-    : (asRecord(parsed)?.agents as unknown[] | undefined) ?? [];
+    : (asRecord(parsed)?.agents as unknown[] | undefined)
+      ?? (asRecord(parsed)?.sessions as unknown[] | undefined)
+      ?? (asRecord(parsed)?.items as unknown[] | undefined)
+      ?? [];
   if (!Array.isArray(rows)) {
     return [];
   }
@@ -314,10 +319,47 @@ export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[
       if (!id) {
         return null;
       }
+      const project = asRecord(row.project);
+      const workspace = asRecord(row.workspace);
+      const metadata = asRecord(row.metadata);
+      const fileLocation = asRecord(row.fileLocation ?? row.file_location);
+      const location = [
+        row.fileLocation,
+        row.file_location,
+        row.fileLocationPath,
+        row.file_location_path,
+        row.workspacePath,
+        row.workspace_path,
+        row.workspaceRoot,
+        row.workspace_root,
+        row.workingDirectory,
+        row.working_directory,
+        row.cwd,
+        row.workdir,
+        row.repositoryPath,
+        row.repository_path,
+        row.repoPath,
+        row.repo_path,
+        row.folderPath,
+        row.folder_path,
+        row.location,
+        row.projectName,
+        row.project_name,
+        row.project,
+        project?.name,
+        workspace?.path,
+        workspace?.name,
+        fileLocation?.path,
+        fileLocation?.name,
+        metadata?.workspacePath,
+        metadata?.cwd,
+      ].find((value) => typeof value === 'string' && value.trim());
       return {
         id,
         name: String(row.agentName ?? row.name ?? id),
-        updatedAt: String(row.updatedAt ?? ''),
+        updatedAt: String(row.updatedAt ?? row.lastUpdatedAt ?? row.createdAt ?? ''),
+        projectId: String(row.projectId ?? row.project_id ?? project?.id ?? '').trim(),
+        location: typeof location === 'string' ? location.trim() : '',
       };
     })
     .filter((item): item is CosmosAgent => item !== null);

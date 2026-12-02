@@ -1,6 +1,13 @@
 import * as vscode from 'vscode';
 import { checkoutGitBranch, readGitOverview } from './gitInfo';
-import { browserClick, browserGo, browserRead, browserType } from './sharedBrowser';
+import {
+  browserClick,
+  browserGo,
+  browserPressKey,
+  browserRead,
+  browserScroll,
+  browserType,
+} from './sharedBrowser';
 
 function truncate(text: string, max = 8000): string {
   if (text.length <= max) {
@@ -20,6 +27,8 @@ function jsonResult(value: unknown): string {
 export async function createVscodeTools(hooks?: {
   moveSession?: (folderPath: string) => Promise<string>;
   shareFile?: (filePath: string) => Promise<string>;
+  spawnSubtask?: (title: string, task: string) => Promise<string>;
+  getSubtaskStatus?: (taskId: string) => string;
 }): Promise<Record<string, unknown>> {
   const [{ tool }, { z }] = await Promise.all([import('ai'), import('zod')]);
   const vscode_get_active_editor = tool({
@@ -170,7 +179,7 @@ export async function createVscodeTools(hooks?: {
 
   const vscode_browser_read = tool({
     description:
-      'Read the shared VS Code browser tab: title, URL, visible text, and the latest laser circle. You and the user share this one page.',
+      'Read the shared VS Code browser tab: title, URL, visible text, latest freehand markup, and a screenshot path. Use the image view tool on that path when layout or visual details matter.',
     inputSchema: z.object({}),
     execute: async () => jsonResult({ ok: true, page: await browserRead() }),
   });
@@ -185,7 +194,7 @@ export async function createVscodeTools(hooks?: {
 
   const vscode_browser_click = tool({
     description:
-      'Click the shared browser. x and y are percentages of the page, 0 at the top-left. Use the laser circle percentages when the user highlighted a target.',
+      'Click the shared browser page. x and y are percentages of the page, 0 at the top-left. Use the latest markup bounds and screenshot to choose a target.',
     inputSchema: z.object({
       xPercent: z.number().describe('0 to 100 from the left'),
       yPercent: z.number().describe('0 to 100 from the top'),
@@ -200,6 +209,26 @@ export async function createVscodeTools(hooks?: {
       text: z.string(),
     }),
     execute: async ({ text }) => jsonResult({ ok: true, message: await browserType(text) }),
+  });
+
+  const vscode_browser_scroll = tool({
+    description: 'Scroll the shared browser page. Positive deltaY scrolls down; negative deltaY scrolls up.',
+    inputSchema: z.object({
+      deltaY: z.number().describe('Vertical scroll distance in pixels; positive is down'),
+      deltaX: z.number().optional().describe('Horizontal scroll distance in pixels; positive is right'),
+    }),
+    execute: async ({ deltaY, deltaX }) => jsonResult({ ok: true, message: await browserScroll(deltaY, deltaX ?? 0) }),
+  });
+
+  const vscode_browser_press_key = tool({
+    description: 'Press a navigation key in the shared browser, such as Tab, Enter, Escape, or PageDown.',
+    inputSchema: z.object({
+      key: z.enum([
+        'Enter', 'Tab', 'Escape', 'ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight',
+        'Home', 'End', 'PageDown', 'PageUp', 'Backspace', 'Delete', 'Space',
+      ]),
+    }),
+    execute: async ({ key }) => jsonResult({ ok: true, message: await browserPressKey(key) }),
   });
 
   const vscode_git_overview = tool({
@@ -243,6 +272,30 @@ export async function createVscodeTools(hooks?: {
     },
   });
 
+  const vscode_spawn_subtask = tool({
+    description:
+      'Start an independent, well-scoped coding task in a separate local Auggie session. It runs in the background while you continue. Use only for work that can proceed without waiting for your current edits; avoid overlapping files. The user can open or stop it from Background tasks.',
+    inputSchema: z.object({
+      title: z.string().min(1).max(80).describe('Short label shown in Background tasks'),
+      task: z.string().min(1).max(6000).describe('Self-contained task instructions for the background worker'),
+    }),
+    execute: async ({ title, task }) => {
+      if (!hooks?.spawnSubtask) {
+        return jsonResult({ ok: false, message: 'Background subtasks are unavailable in this session.' });
+      }
+      return hooks.spawnSubtask(title, task);
+    },
+  });
+
+  const vscode_get_subtask_status = tool({
+    description:
+      'Check the state and completion summary of a background subtask you previously started. Do not wait for a running task unless its result is needed before continuing.',
+    inputSchema: z.object({
+      taskId: z.string().min(1).describe('Background task ID returned by vscode_spawn_subtask'),
+    }),
+    execute: async ({ taskId }) => hooks?.getSubtaskStatus?.(taskId) ?? jsonResult({ ok: false, message: 'Background subtasks are unavailable.' }),
+  });
+
   return {
     vscode_get_active_editor,
     vscode_get_open_tabs,
@@ -253,9 +306,12 @@ export async function createVscodeTools(hooks?: {
     vscode_browser_go,
     vscode_browser_click,
     vscode_browser_type,
+    vscode_browser_scroll,
+    vscode_browser_press_key,
     vscode_git_overview,
     vscode_git_checkout,
     vscode_get_workspace_info,
     vscode_move_session,
+    ...(hooks?.spawnSubtask ? { vscode_spawn_subtask, vscode_get_subtask_status } : {}),
   };
 }
