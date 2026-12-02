@@ -264,15 +264,11 @@ export function listConfiguredMcpServers(): McpServerStatus[] {
  * Write a merged mcpServers JSON for `auggie --mcp-config <file>`.
  * Includes Augment + IDE/extension MCP (postgres, bolt/neo4j, memgraph, localhost, …).
  */
-export function writeMergedMcpConfigFile(
-  targetPath: string,
-  options?: { sharedBrowser?: boolean },
-): {
+export function writeMergedMcpConfigFile(targetPath: string): {
   count: number;
   statuses: McpServerStatus[];
 } {
   const { merged, statuses } = discoverMcpServers();
-  void options;
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(targetPath, JSON.stringify({ mcpServers: merged }, null, 2), 'utf8');

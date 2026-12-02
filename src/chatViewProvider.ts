@@ -80,6 +80,8 @@ interface TrackedAgentFile {
   path: string;
   beforeExisted: boolean;
   before: Buffer | null;
+  /** Last committed bytes when capture may have raced past the write. */
+  gitBefore?: Buffer | null;
   editorBefore?: string;
 }
 
@@ -205,6 +207,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private readonly agentChangesIndexPath: string;
   private agentChangeReviews: StoredAgentChangeReview[] = [];
   private activeAgentTurns = new Map<string, ActiveAgentTurn>();
+  private agentChangeWatchers: vscode.Disposable[] = [];
   private backgroundSubtasks = new Map<string, BackgroundSubtaskRecord>();
   private activeParentTask = '';
   private readonly temporaryImagePaths = new Set<string>();
@@ -1583,6 +1586,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const snapshotDirectory = path.join(this.agentChangesDirectory, this.agentSnapshotDirectoryName(msg.turnId));
       fs.mkdirSync(snapshotDirectory, { recursive: true });
       this.activeAgentTurns.set(msg.turnId, { turnId: msg.turnId, snapshotDirectory, files: new Map() });
+      this.ensureAgentChangeWatchers();
     } else if (msg.type === 'toolCallStart') {
       const kind = (msg.kind ?? '').toLowerCase();
       const title = msg.title.toLowerCase().replace(/[^a-z]+/g, ' ');
@@ -1602,7 +1606,63 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post(msg);
   }
 
-  private captureAgentFile(filePath: string, turn: ActiveAgentTurn | undefined): void {
+  private ensureAgentChangeWatchers(): void {
+    if (this.agentChangeWatchers.length || !this.activeAgentTurns.size) {
+      return;
+    }
+    const roots = [this.manager.workspaceRoot, ...this.manager.extraWorkspaces].filter(
+      (root): root is string => Boolean(root),
+    );
+    for (const root of roots) {
+      const pattern = new vscode.RelativePattern(root, '**/*');
+      const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+      // Only create/delete: onDidChange often fires after the write, so content
+      // snapshots stay on toolCallStart + git HEAD fallback instead.
+      const touch = (uri: vscode.Uri, created: boolean, deleted: boolean) => {
+        for (const turn of this.activeAgentTurns.values()) {
+          this.captureAgentFile(uri.fsPath, turn, { created, deleted });
+        }
+      };
+      this.agentChangeWatchers.push(
+        watcher,
+        watcher.onDidCreate((uri) => touch(uri, true, false)),
+        watcher.onDidDelete((uri) => touch(uri, false, true)),
+      );
+    }
+  }
+
+  private disposeAgentChangeWatchers(): void {
+    if (this.activeAgentTurns.size) {
+      return;
+    }
+    for (const disposable of this.agentChangeWatchers) {
+      disposable.dispose();
+    }
+    this.agentChangeWatchers = [];
+  }
+
+  private readGitHeadBytes(root: string, absolute: string): Buffer | null {
+    try {
+      const relative = path.relative(path.resolve(root), absolute).split(path.sep).join('/');
+      if (!relative || relative.startsWith('..')) {
+        return null;
+      }
+      return execFileSync('git', ['show', `HEAD:${relative}`], {
+        cwd: root,
+        encoding: 'buffer',
+        maxBuffer: 8 * 1024 * 1024,
+        windowsHide: true,
+      }) as Buffer;
+    } catch {
+      return null;
+    }
+  }
+
+  private captureAgentFile(
+    filePath: string,
+    turn: ActiveAgentTurn | undefined,
+    hint?: { created?: boolean; deleted?: boolean },
+  ): void {
     if (!turn || !filePath) {
       return;
     }
@@ -1627,23 +1687,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     try {
-      const existed = fs.existsSync(absolute);
-      if (existed && !fs.statSync(absolute).isFile()) {
+      const existed = hint?.created ? false : hint?.deleted ? true : fs.existsSync(absolute);
+      if (!hint?.deleted && existed && fs.existsSync(absolute) && !fs.statSync(absolute).isFile()) {
         return;
       }
       const openDocument = vscode.workspace.textDocuments.find(
         (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === absolute,
       );
-      const before = existed
-        ? openDocument?.isDirty
-          ? Buffer.from(openDocument.getText(), 'utf8')
-          : fs.readFileSync(absolute)
-        : null;
+      const gitBefore = this.readGitHeadBytes(root, absolute);
+      const before = hint?.created
+        ? null
+        : hint?.deleted
+          ? gitBefore
+          : existed
+            ? openDocument?.isDirty
+              ? Buffer.from(openDocument.getText(), 'utf8')
+              : fs.existsSync(absolute)
+                ? fs.readFileSync(absolute)
+                : gitBefore
+            : null;
       turn.files.set(absolute, {
         path: absolute,
-        beforeExisted: existed,
+        beforeExisted: existed || Boolean(gitBefore && hint?.deleted),
         before,
-        editorBefore: openDocument?.getText(),
+        gitBefore,
+        editorBefore: hint?.created || hint?.deleted ? undefined : openDocument?.getText(),
       });
     } catch {
       // A file that cannot be read safely cannot receive a review checkpoint.
@@ -1660,6 +1728,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     this.activeAgentTurns.delete(msg.turnId);
+    this.disposeAgentChangeWatchers();
     const changes: StoredAgentFileChange[] = [];
     for (const tracked of turn.files.values()) {
       try {
@@ -1676,9 +1745,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           editorAfter !== undefined && editorAfter !== tracked.editorBefore
             ? Buffer.from(editorAfter, 'utf8')
             : diskAfter;
-        const before = tracked.before;
+        let before = tracked.before;
+        let beforeExisted = tracked.beforeExisted;
+        const snappedTooLate =
+          beforeExisted === afterExisted &&
+          Boolean(before && after && before.equals(after)) &&
+          Boolean(tracked.gitBefore && after && !tracked.gitBefore.equals(after));
+        if (snappedTooLate && tracked.gitBefore) {
+          // Tool notification arrived after the write; fall back to HEAD for Undo.
+          before = tracked.gitBefore;
+          beforeExisted = true;
+        }
         const unchanged =
-          tracked.beforeExisted === afterExisted &&
+          beforeExisted === afterExisted &&
           ((!before && !after) || Boolean(before && after && before.equals(after)));
         if (unchanged) {
           continue;
@@ -1689,14 +1768,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         const afterSnapshot = path.join(turn.snapshotDirectory, `${id}.after`);
         fs.writeFileSync(beforeSnapshot, before ?? Buffer.alloc(0));
         fs.writeFileSync(afterSnapshot, after ?? Buffer.alloc(0));
-        const kind = !tracked.beforeExisted ? 'added' : !afterExisted ? 'deleted' : 'modified';
+        const kind = !beforeExisted ? 'added' : !afterExisted ? 'deleted' : 'modified';
         const change: StoredAgentFileChange = {
           id,
           path: tracked.path,
           label: path.basename(tracked.path),
           kind,
           status: 'pending',
-          beforeExisted: tracked.beforeExisted,
+          beforeExisted,
           afterExisted,
           beforeSnapshot,
           afterSnapshot,
@@ -2227,6 +2306,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         files: new Map(),
         subtaskId: taskId,
       });
+      this.ensureAgentChangeWatchers();
       record.summary.state = 'running';
       record.summary.stage = `Working · ${msg.modelLabel}`;
       this.appendBackgroundTaskLog(record, `Working with ${msg.modelLabel}`);
@@ -2259,7 +2339,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     if (msg.type === 'toolCallEnd') {
-      this.appendBackgroundTaskLog(record, `${msg.status === 'success' ? 'Finished' : 'Failed'} · ${msg.title}`);
+      this.appendBackgroundTaskLog(
+        record,
+        `${msg.status === 'success' ? 'Finished' : 'Failed'} · ${msg.summary ?? msg.toolCallId}`,
+      );
       return;
     }
     if (msg.type === 'clientStatus') {
@@ -3054,6 +3137,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   dispose(): void {
+    this.activeAgentTurns.clear();
+    this.disposeAgentChangeWatchers();
     this.manager.dispose();
     for (const d of this.disposables) {
       d.dispose();

@@ -55,13 +55,16 @@ function extractTextContent(content: unknown): string {
   if (typeof content === 'string') {
     return content;
   }
+  if (Array.isArray(content)) {
+    return content.map((part) => extractTextContent(part)).join('');
+  }
   if (typeof content === 'object' && content !== null) {
-    const c = content as { type?: string; text?: string };
-    if (c.type === 'text' && typeof c.text === 'string') {
-      return c.text;
-    }
+    const c = content as { type?: string; text?: string; content?: unknown };
     if (typeof c.text === 'string') {
       return c.text;
+    }
+    if (c.content !== undefined) {
+      return extractTextContent(c.content);
     }
   }
   return '';
