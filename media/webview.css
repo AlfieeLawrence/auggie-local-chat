@@ -2115,6 +2115,37 @@ body.vscode-high-contrast .setup-logo {
 
 .cosmos-target.open {
   display: flex;
+  flex-wrap: wrap;
+}
+
+.cosmos-create {
+  display: flex;
+  flex: 1 1 150px;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cosmos-create .settings-select {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
+}
+
+.cosmos-new {
+  flex: 0 0 auto;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--auggie-border);
+  border-radius: 6px;
+  background: var(--auggie-soft);
+  color: var(--vscode-foreground);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cosmos-new:hover {
+  background: var(--vscode-button-secondaryBackground, var(--auggie-soft));
 }
 
 .cosmos-target .settings-select {
@@ -2283,6 +2314,10 @@ body.control .cosmos-field {
   gap: 4px;
 }
 
+body.control .cosmos-create .settings-select {
+  width: auto;
+}
+
 body.control .settings-select,
 body.control .choice-scroll,
 body.control .choice-chip,
@@ -2350,13 +2385,91 @@ body.control .choice-chip {
 }
 
 .control-card {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px;
+  display: block;
+  padding: 0;
   border: 1px solid var(--auggie-border);
   border-radius: 12px;
   background: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-foreground));
+}
+
+.control-card > summary {
+  cursor: pointer;
+  list-style: none;
+  padding: 10px 14px;
+}
+
+.control-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.control-card > summary::before {
+  content: '▸';
+  display: inline-block;
+  width: 1em;
+  margin-right: 6px;
+}
+
+.control-card[open] > summary::before {
+  content: '▾';
+}
+
+.control-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 14px 14px;
+}
+
+.control-card:not([open]) > .control-card-body {
+  display: none;
+}
+
+.gitlab-url {
+  width: 100%;
+  min-width: 0;
+  height: 28px;
+  box-sizing: border-box;
+  border: 1px solid var(--auggie-border);
+  border-radius: 6px;
+  background: var(--vscode-input-background);
+  color: var(--vscode-input-foreground);
+  padding: 0 8px;
+}
+
+.control-card > summary::-webkit-details-marker {
+  display: none;
+}
+
+.session-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.session-row .history-item {
+  flex: 1;
+  min-width: 0;
+}
+
+body.status {
+  height: 100%;
+  overflow: auto;
+}
+
+body.status .status-dock {
+  position: static;
+  display: none;
+  width: auto;
+  max-height: none;
+  margin: 0;
+  box-shadow: none;
+  border: 0;
+  background: transparent;
+}
+
+body.status .status-dock.open {
+  display: flex;
 }
 
 .control-card .cosmos-bar {

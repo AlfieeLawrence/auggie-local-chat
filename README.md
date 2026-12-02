@@ -7,16 +7,16 @@ The chat sits in the secondary sidebar. Settings sit on the activity bar. Local 
 ## Install on this machine or another
 
 1. Build the install file: `npm install`, then `npm run package`.
-2. Copy `auggie-local-chat-0.1.0.vsix` to the other computer.
+2. Download `auggie-local-chat-0.2.0.vsix` from the GitHub release, or build it with `npm run package`.
 3. In VS Code or VS Code Insiders, open the Extensions view, choose **Install from VSIX...**, and pick that file.
 
 From a terminal:
 
 ```bash
-code --install-extension auggie-local-chat-0.1.0.vsix --force
+code --install-extension auggie-local-chat-0.2.0.vsix --force
 ```
 
-On Insiders, use `code-insiders` instead of `code`. Reload the window after it installs. The other machine still needs Node.js and a signed-in `auggie` CLI. The extension prompts for both on first launch.
+On Insiders, use `code-insiders` instead of `code`. Reload the window after it installs. The other machine needs Node.js and a signed-in `auggie` CLI. The extension prompts for both on first launch. The shared browser tab needs Google Chrome or Microsoft Edge.
 
 ## Features
 

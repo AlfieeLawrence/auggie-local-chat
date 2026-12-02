@@ -1,16 +1,20 @@
 import * as vscode from 'vscode';
 import { ChatViewProvider } from './chatViewProvider';
-import { ControlViewProvider } from './controlViewProvider';
+import { ControlViewProvider, StatusViewProvider } from './controlViewProvider';
 
 export function activate(context: vscode.ExtensionContext): void {
   const provider = new ChatViewProvider(context.extensionUri, context.globalStorageUri);
   const control = new ControlViewProvider(provider);
+  const status = new StatusViewProvider(provider);
 
   context.subscriptions.push(
     vscode.window.registerWebviewViewProvider(ChatViewProvider.viewType, provider, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     vscode.window.registerWebviewViewProvider(ControlViewProvider.viewType, control, {
+      webviewOptions: { retainContextWhenHidden: true },
+    }),
+    vscode.window.registerWebviewViewProvider(StatusViewProvider.viewType, status, {
       webviewOptions: { retainContextWhenHidden: true },
     }),
     provider,

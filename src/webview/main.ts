@@ -73,6 +73,7 @@ const state = {
   permissionProfile: 'assisted' as PermissionProfile,
   sandboxTerminal: true,
   sharedBrowser: false,
+  gitlabUrl: '',
   cloudMode: false,
   surface: 'local' as 'local' | 'cosmos',
   cosmos: {
@@ -251,6 +252,10 @@ function enhanceCodeBlocks(html: string): string {
 function mount(): void {
   if (app.dataset.surface === 'control') {
     mountControl();
+    return;
+  }
+  if (app.dataset.surface === 'status') {
+    mountStatus();
     return;
   }
   mountChat();
@@ -1491,6 +1496,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.permissionProfile = msg.permissionProfile;
       state.sandboxTerminal = msg.sandboxTerminal;
       state.sharedBrowser = msg.sharedBrowser;
+      state.gitlabUrl = msg.gitlabUrl ?? '';
       state.cloudMode = msg.cloudMode;
       state.surface = msg.surface ?? (msg.cloudMode ? 'cosmos' : 'local');
       if (msg.cosmos) {
@@ -1577,9 +1583,10 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     }
 
     case 'showStatusCard':
+      if (app.dataset.surface !== 'status') {
+        break;
+      }
       state.statusCardOpen = true;
-      state.usageOpen = false;
-      renderUsagePopover();
       renderStatusCard();
       break;
 
@@ -1792,9 +1799,13 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     if (!isStreamEvent(msg.type)) {
       renderControl();
     }
+  } else if (app.dataset.surface === 'status') {
+    if (!isStreamEvent(msg.type)) {
+      state.statusCardOpen = true;
+      renderStatusCard();
+    }
   } else if (!isStreamEvent(msg.type)) {
     renderSurfaceChrome();
-    renderStatusCard();
   }
 }
 
@@ -2044,6 +2055,20 @@ function appendSelect(
   return select;
 }
 
+function selectWithNew(
+  select: HTMLSelectElement,
+  title: string,
+  message: 'createCosmosEnvironment' | 'createCosmosProject',
+): HTMLElement {
+  const wrap = el('div', 'cosmos-create');
+  const add = el('button', 'cosmos-new', 'New') as HTMLButtonElement;
+  add.type = 'button';
+  add.title = title;
+  add.addEventListener('click', () => post({ type: message }));
+  wrap.append(select, add);
+  return wrap;
+}
+
 function cosmosField(label: string, control: HTMLElement): HTMLElement {
   const row = el('label', 'cosmos-field');
   row.append(el('span', 'cosmos-label', label), control);
@@ -2063,25 +2088,33 @@ function appendCosmosOptions(parent: HTMLElement): void {
   parent.appendChild(
     cosmosField(
       'Location',
-      appendSelect(
-        (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
-        state.cosmos.projectId ?? '',
-        'Select location',
-        (projectId) => post({ type: 'setCosmosProject', projectId }),
+      selectWithNew(
+        appendSelect(
+          (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
+          state.cosmos.projectId ?? '',
+          'Select location',
+          (projectId) => post({ type: 'setCosmosProject', projectId }),
+        ),
+        'Create a Cosmos file location',
+        'createCosmosProject',
       ),
     ),
   );
   parent.appendChild(
     cosmosField(
       'Environment',
-      appendSelect(
-        state.cosmos.environments.map((environment) => ({
-          id: environment.id,
-          label: environment.name,
-        })),
-        state.cosmos.environmentId,
-        'Select environment',
-        (environmentId) => post({ type: 'setCosmosEnvironment', environmentId }),
+      selectWithNew(
+        appendSelect(
+          state.cosmos.environments.map((environment) => ({
+            id: environment.id,
+            label: environment.name,
+          })),
+          state.cosmos.environmentId,
+          'Select environment',
+          (environmentId) => post({ type: 'setCosmosEnvironment', environmentId }),
+        ),
+        'Create a Cosmos environment',
+        'createCosmosEnvironment',
       ),
     ),
   );
@@ -2113,22 +2146,30 @@ function renderCosmosTarget(): void {
     return;
   }
   row.appendChild(
-    appendSelect(
-      state.cosmos.environments.map((environment) => ({
-        id: environment.id,
-        label: environment.name,
-      })),
-      state.cosmos.environmentId,
-      'Select environment',
-      (environmentId) => post({ type: 'setCosmosEnvironment', environmentId }),
+    selectWithNew(
+      appendSelect(
+        state.cosmos.environments.map((environment) => ({
+          id: environment.id,
+          label: environment.name,
+        })),
+        state.cosmos.environmentId,
+        'Select environment',
+        (environmentId) => post({ type: 'setCosmosEnvironment', environmentId }),
+      ),
+      'Create a Cosmos environment',
+      'createCosmosEnvironment',
     ),
   );
   row.appendChild(
-    appendSelect(
-      (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
-      state.cosmos.projectId ?? '',
-      'Select location',
-      (projectId) => post({ type: 'setCosmosProject', projectId }),
+    selectWithNew(
+      appendSelect(
+        (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
+        state.cosmos.projectId ?? '',
+        'Select location',
+        (projectId) => post({ type: 'setCosmosProject', projectId }),
+      ),
+      'Create a Cosmos file location',
+      'createCosmosProject',
     ),
   );
   const privacy = el('label', 'cosmos-private');
@@ -2234,6 +2275,39 @@ function renderSurfaceChrome(): void {
   renderCosmosTarget();
 }
 
+function controlCard(title: string): HTMLDetailsElement {
+  const card = document.createElement('details');
+  card.className = 'control-card';
+  card.open = true;
+  const summary = document.createElement('summary');
+  summary.className = 'settings-label';
+  summary.textContent = title;
+  const body = document.createElement('div');
+  body.className = 'control-card-body';
+  card.append(summary, body);
+  const appendChild = card.appendChild.bind(card);
+  card.appendChild = <T extends Node>(node: T): T => {
+    if (node === summary || node === body) {
+      return appendChild(node);
+    }
+    return body.appendChild(node);
+  };
+  card.append = (...nodes: Array<Node | string>) => {
+    body.append(...nodes);
+  };
+  return card;
+}
+
+function mountStatus(): void {
+  app.innerHTML = '';
+  const host = el('div', 'usage-popover status-dock');
+  host.id = 'status-card';
+  app.appendChild(host);
+  state.statusCardOpen = true;
+  renderStatusCard();
+  post({ type: 'ready' });
+}
+
 function renderControl(): void {
   const scroll = document.getElementById('control-scroll');
   if (!scroll) {
@@ -2253,8 +2327,7 @@ function renderControl(): void {
   hero.appendChild(openLarge);
   scroll.appendChild(hero);
 
-  const surfaceCard = el('section', 'control-card');
-  surfaceCard.appendChild(el('div', 'settings-label', 'SURFACE'));
+  const surfaceCard = controlCard('SURFACE');
   const switcher = el('div', 'surface-switch');
   switcher.id = 'surface-switch';
   surfaceCard.appendChild(switcher);
@@ -2264,8 +2337,7 @@ function renderControl(): void {
   scroll.appendChild(surfaceCard);
   renderSurfaceChrome();
 
-  const modeCard = el('section', 'control-card');
-  modeCard.appendChild(el('div', 'settings-label', 'AGENT MODE'));
+  const modeCard = controlCard('AGENT MODE');
   const modes = el('div', 'choice-scroll wrap');
   (Object.keys(MODE_DETAILS) as AppMode[]).forEach((modeId) => {
     const mode = MODE_DETAILS[modeId];
@@ -2282,8 +2354,7 @@ function renderControl(): void {
   modeCard.appendChild(modes);
   scroll.appendChild(modeCard);
 
-  const permissionCard = el('section', 'control-card');
-  permissionCard.appendChild(el('div', 'settings-label', 'PERMISSIONS'));
+  const permissionCard = controlCard('PERMISSIONS');
   const permissions = el('div', 'choice-scroll wrap');
   (Object.keys(PERMISSION_DETAILS) as PermissionProfile[]).forEach((profileId) => {
     const profile = PERMISSION_DETAILS[profileId];
@@ -2300,8 +2371,7 @@ function renderControl(): void {
   permissionCard.appendChild(permissions);
   scroll.appendChild(permissionCard);
 
-  const toggleCard = el('section', 'control-card');
-  toggleCard.appendChild(el('div', 'settings-label', 'BEHAVIOR'));
+  const toggleCard = controlCard('BEHAVIOR');
   const toggles: Array<[string, boolean, (enabled: boolean) => void]> = [
     ['Sandbox terminal', state.sandboxTerminal, (enabled) => post({ type: 'setSandboxTerminal', enabled })],
     ['Shared browser', state.sharedBrowser, (enabled) => post({ type: 'setSharedBrowser', enabled })],
@@ -2318,8 +2388,33 @@ function renderControl(): void {
   }
   scroll.appendChild(toggleCard);
 
-  const webCard = el('section', 'control-card');
-  webCard.appendChild(el('div', 'settings-label', 'WEB AGENTS'));
+  const browserCard = controlCard('BROWSER');
+  browserCard.appendChild(
+    el(
+      'div',
+      'cosmos-hint',
+      'Opens a shared browser tab in this window. Leave the address empty for a blank page, or enter a self-hosted GitLab URL and sign in there. Turn on Laser in that tab to circle what Auggie should click.',
+    ),
+  );
+  const gitlabInput = document.createElement('input');
+  gitlabInput.className = 'gitlab-url';
+  gitlabInput.type = 'url';
+  gitlabInput.placeholder = 'https://gitlab.example.com';
+  gitlabInput.value = state.gitlabUrl;
+  gitlabInput.spellcheck = false;
+  const openBrowser = el('button', 'choice-chip selected', 'Open in editor') as HTMLButtonElement;
+  openBrowser.type = 'button';
+  openBrowser.addEventListener('click', () => {
+    state.gitlabUrl = gitlabInput.value.trim();
+    post({ type: 'openSharedBrowser', url: state.gitlabUrl });
+  });
+  const comment = el('button', 'choice-chip', 'Comment on this screen') as HTMLButtonElement;
+  comment.type = 'button';
+  comment.addEventListener('click', () => post({ type: 'commentOnScreen' }));
+  browserCard.append(gitlabInput, openBrowser, comment);
+  scroll.appendChild(browserCard);
+
+  const webCard = controlCard('WEB AGENTS');
   webCard.appendChild(
     el(
       'div',
@@ -2333,6 +2428,8 @@ function renderControl(): void {
     'slack-team': 'Slack',
     'linear-app': 'Linear app',
     'linear-user': 'Linear',
+    'gitlab-user': 'GitLab',
+    'gitlab-app': 'GitLab app',
   };
   const shown = (state.cosmos.integrations ?? []).filter((item) => integrationNames[item.id]);
   if (!shown.length) {
@@ -2355,8 +2452,7 @@ function renderControl(): void {
   webCard.appendChild(setup);
   scroll.appendChild(webCard);
 
-  const modelCard = el('section', 'control-card');
-  modelCard.appendChild(el('div', 'settings-label', 'MODEL'));
+  const modelCard = controlCard('MODEL');
   const details = el('details', 'model-dropdown') as HTMLDetailsElement;
   const currentModel = availableModels().find((model) => model.id === state.model);
   details.appendChild(el('summary', undefined, currentModel?.label ?? state.model));
@@ -2386,8 +2482,11 @@ function renderControl(): void {
   modelCard.appendChild(efforts);
   scroll.appendChild(modelCard);
 
-  const savedCard = el('section', 'control-card');
-  savedCard.appendChild(el('div', 'settings-label', 'SAVED SESSIONS'));
+  const savedCard = controlCard('SESSIONS');
+  const newSession = el('button', 'choice-chip selected', 'New chat') as HTMLButtonElement;
+  newSession.type = 'button';
+  newSession.addEventListener('click', () => post({ type: 'newChat' }));
+  savedCard.appendChild(newSession);
   if (!state.sessions.length) {
     savedCard.appendChild(el('div', 'cosmos-hint', 'Saved chats appear here after the first message.'));
   } else {
@@ -2400,7 +2499,12 @@ function renderControl(): void {
       );
       button.addEventListener('click', () => post({ type: 'openSession', sessionId: session.id }));
       button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'local', session.id));
-      savedCard.appendChild(button);
+      const row = el('div', 'session-row');
+      const remove = el('button', 'text-button', 'Delete') as HTMLButtonElement;
+      remove.type = 'button';
+      remove.addEventListener('click', () => post({ type: 'deleteSession', sessionId: session.id }));
+      row.append(button, remove);
+      savedCard.appendChild(row);
     }
   }
   for (const agent of state.cosmos.agents.slice(0, 20)) {
@@ -2414,8 +2518,7 @@ function renderControl(): void {
   savedCard.appendChild(el('div', 'cosmos-hint', 'Right-click a local chat to push it to Cosmos, or a Cosmos chat to bring it local.'));
   scroll.appendChild(savedCard);
 
-  const creditCard = el('section', 'control-card');
-  creditCard.appendChild(el('div', 'settings-label', 'CREDITS'));
+  const creditCard = controlCard('CREDITS');
   creditCard.appendChild(
     el(
       'div',
@@ -2429,8 +2532,7 @@ function renderControl(): void {
   creditCard.append(refreshCredits, el('div', 'cosmos-hint', state.usage.note));
   scroll.appendChild(creditCard);
 
-  const account = el('section', 'control-card');
-  account.appendChild(el('div', 'settings-label', 'ACCOUNT'));
+  const account = controlCard('ACCOUNT');
   account.appendChild(el('div', 'cosmos-hint', state.auth.message || 'Account'));
   const accountRow = el('div', 'cosmos-row');
   const signIn = el('button', 'choice-chip', 'Sign in');

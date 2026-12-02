@@ -132,6 +132,10 @@ export class AuggieManager implements vscode.Disposable {
     this.journal = new SessionJournal(settings.sessionStorageRoot, this.workspaceRoot);
   }
 
+  get isTurning(): boolean {
+    return this.turning;
+  }
+
   get workspaceRoot(): string | null {
     const opened = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
     const picked = this.settings.cloudMode ? this.settings.cosmosFolder?.trim() : '';
@@ -594,6 +598,14 @@ export class AuggieManager implements vscode.Disposable {
         'Work autonomously toward the requested outcome. Verify changes and respect all permission prompts.',
     };
     sections.push(GIT_IDENTITY_RULE.trim());
+    sections.push(
+      [
+        '[Repository]',
+        'Use vscode_git_overview to read the current branch, status, and worktrees.',
+        'Use vscode_git_checkout only when the user asks to switch branch.',
+        'GitHub and GitLab are available after they are connected in the Auggie settings panel.',
+      ].join('\n'),
+    );
     sections.push(`[Operating Mode: ${this.settings.appMode}]\n${modeInstruction[this.settings.appMode]}`);
     if (this.importedNote) {
       sections.push(this.importedNote);
@@ -631,11 +643,13 @@ export class AuggieManager implements vscode.Disposable {
     if (this.settings.sharedBrowser) {
       sections.push(
         [
-          `[Shared Browser]`,
-          `A headed Playwright browser MCP is available (auggie-shared-browser / playwright tools).`,
-          `Use it to open pages, inspect the live UI, click through menus, fill forms, and verify flows.`,
-          `Prefer snapshot → act → snapshot loops. Narrate key UI steps briefly so the user can follow along.`,
-          `Do not close the shared browser unless the user asks.`,
+          `[Shared browser]`,
+          `A browser tab inside VS Code shares one page with the user.`,
+          `Use vscode_browser_read for the page text and the latest laser circle.`,
+          `Use vscode_browser_click with percentages, vscode_browser_type to type, and vscode_browser_go to open an address.`,
+          `When the user circles a spot with the laser, click that area if it matches what they mean.`,
+          `An empty Open in editor request is a blank page. A self-hosted GitLab address is just a URL in that same tab.`,
+          `Do not ask the user to paste passwords.`,
         ].join('\n'),
       );
     }

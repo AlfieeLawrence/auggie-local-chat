@@ -11,10 +11,15 @@ import {
 } from './auth';
 import { AuggieManager } from './auggieManager';
 import { GIT_IDENTITY_RULE } from './gitIdentity';
+import { readGitOverview } from './gitInfo';
+import { openSharedBrowser, setBrowserHighlightHandler } from './sharedBrowser';
 import {
   attachAgentToProject,
   connectCosmosIntegration,
+  createCosmosEnvironment,
+  createCosmosProject,
   createCosmosSession,
+  getDefaultCosmosEnvironment,
   isPersonalVisibility,
   listCosmosAgents,
   listCosmosEnvironments,
@@ -60,6 +65,7 @@ function getConfig() {
     permissionProfile: cfg.get<PermissionProfile>('permissionProfile', 'assisted'),
     sandboxTerminal: cfg.get<boolean>('sandboxTerminal', true),
     sharedBrowser: cfg.get<boolean>('sharedBrowser', false),
+    gitlabUrl: cfg.get<string>('gitlabUrl', ''),
     includeActiveFileByDefault: cfg.get<boolean>('includeActiveFileByDefault', true),
     cloudMode: cfg.get<boolean>('cloudMode', false),
     cosmosEnvironmentId: cfg.get<string>('cosmosEnvironmentId', ''),
@@ -137,6 +143,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   };
   private readonly mcpConfigPath: string;
   private readonly gitRulePath: string;
+  private pendingBrowserHighlight = '';
   private readonly usageLedgerPath: string;
   private usage: CreditSummary;
   private currentChatAuggieId: string | null = null;
@@ -198,6 +205,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.manager.moveSession = (folderPath) => this.moveSessionTo(folderPath);
     this.manager.shareFile = (filePath) => this.shareFileWithCosmos(filePath);
+    setBrowserHighlightHandler((text) => this.deliverBrowserHighlight(text));
     this.disposables.push(this.createTransferStatusItems());
 
     this.disposables.push(
@@ -304,6 +312,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       permissionProfile: this.permissionProfile,
       sandboxTerminal: this.sandboxTerminal,
       sharedBrowser: this.sharedBrowser,
+      gitlabUrl: cfg.gitlabUrl,
       cloudMode: this.cloudMode,
       surface: this.surface,
       enableToolSearch: this.enableToolSearch,
@@ -561,6 +570,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         if (this.auth.phase === 'ok') {
           await this.manager.newSession();
         }
+        await this.openView();
         await this.pushInitState();
         break;
 
@@ -572,9 +582,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         }
         this.currentChatAuggieId = null;
         this.usage = summarizeLedger(this.usageLedgerPath, null);
+        await this.openView();
         await this.pushInitState();
         break;
       }
+
+      case 'deleteSession':
+        await this.deleteSession(msg.sessionId);
+        break;
 
       case 'refreshUsage':
         void this.refreshUsage(false);
@@ -655,8 +670,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           .getConfiguration('auggieChat')
           .update('sharedBrowser', msg.enabled, vscode.ConfigurationTarget.Global);
         this.manager.updateSettings({ sharedBrowser: msg.enabled });
-        if (this.auth.phase === 'ok') {
-          await this.manager.restart();
+        if (msg.enabled) {
+          const detail = await openSharedBrowser(getConfig().gitlabUrl);
+          this.post({ type: 'notice', message: detail });
         }
         await this.pushInitState();
         break;
@@ -681,6 +697,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await this.saveChatConfig('cosmosProjectId', msg.projectId);
         this.syncRuntime();
         await this.pushInitState();
+        break;
+
+      case 'createCosmosEnvironment':
+        await this.promptCreateEnvironment();
+        break;
+
+      case 'createCosmosProject':
+        await this.promptCreateProject();
         break;
 
       case 'openCosmosSession':
@@ -730,6 +754,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       case 'setupWebAgent':
         await this.setupWebAgent();
+        break;
+
+      case 'openSharedBrowser':
+        await this.enableSharedBrowser(msg.url);
+        break;
+
+      case 'commentOnScreen':
+        await this.commentOnScreen();
         break;
 
       case 'pushChatToCosmos':
@@ -1215,6 +1247,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post(msg);
     if (msg.type === 'turnEnd') {
       void this.refreshUsage(true);
+      const cue = this.pendingBrowserHighlight;
+      if (cue) {
+        this.pendingBrowserHighlight = '';
+        this.post({ type: 'userEcho', text: cue });
+        void this.manager.sendPrompt(cue, []);
+      }
     }
   }
 
@@ -1339,7 +1377,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   async showStatus(): Promise<void> {
-    await this.openView();
+    await vscode.commands.executeCommand('auggieChat.statusView.focus');
     this.updateStatusItem();
     this.post({ type: 'showStatusCard' });
   }
@@ -1378,6 +1416,63 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private async applySurface(cosmos: boolean): Promise<void> {
     await this.showSurface(cosmos ? 'cosmos' : 'local');
+  }
+
+  private async promptCreateEnvironment(): Promise<void> {
+    const name = await vscode.window.showInputBox({
+      title: 'New Cosmos environment',
+      prompt: 'Personal environment on the default Cosmos image',
+      placeHolder: 'my-project',
+      ignoreFocusOut: true,
+    });
+    if (!name?.trim()) {
+      return;
+    }
+    this.post({ type: 'notice', message: `Creating environment ${name.trim()}…` });
+    const created = await createCosmosEnvironment({
+      auggiePath: getConfig().auggiePath,
+      name,
+    });
+    await this.refreshCosmos();
+    const match = this.environments.find(
+      (item) => item.name.toLowerCase() === created.name.toLowerCase(),
+    );
+    if (match) {
+      this.cosmosEnvironmentId = match.id;
+      await this.saveChatConfig('cosmosEnvironmentId', match.id);
+      this.syncRuntime();
+    }
+    this.cosmosStatus = created.detail;
+    this.post({ type: 'notice', message: created.detail });
+    await this.pushInitState();
+  }
+
+  private async promptCreateProject(): Promise<void> {
+    const name = await vscode.window.showInputBox({
+      title: 'New Cosmos file location',
+      prompt: 'Name for the Cosmos project files are filed under',
+      placeHolder: 'test',
+      ignoreFocusOut: true,
+    });
+    if (!name?.trim()) {
+      return;
+    }
+    const created = await createCosmosProject({
+      auggiePath: getConfig().auggiePath,
+      name,
+    });
+    await this.refreshCosmos();
+    const match =
+      this.projects.find((item) => item.id === created.id) ??
+      this.projects.find((item) => item.name.toLowerCase() === created.name.toLowerCase());
+    if (match) {
+      this.cosmosProjectId = match.id;
+      await this.saveChatConfig('cosmosProjectId', match.id);
+      this.syncRuntime();
+    }
+    this.cosmosStatus = created.detail;
+    this.post({ type: 'notice', message: created.detail });
+    await this.pushInitState();
   }
 
   private async refreshCosmos(): Promise<void> {
@@ -1467,7 +1562,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.refreshCosmos();
     }
     const expert = this.chosenExpert();
-    const environment = this.environments.find((item) => item.id === this.cosmosEnvironmentId);
+    let environment = this.environments.find((item) => item.id === this.cosmosEnvironmentId);
+    if (!environment) {
+      environment = (await getDefaultCosmosEnvironment(cfg.auggiePath)) ?? undefined;
+    }
     const project = this.projects.find((item) => item.id === this.cosmosProjectId);
     let detail = 'This chat is now streaming to Cosmos.';
     if (expert) {
@@ -1482,8 +1580,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             : 'This session may use shared team context.',
           project ? `Cosmos file location: ${project.name}.` : 'No Cosmos file location is selected.',
           environment
-            ? `Preferred environment: ${environment.name} (${environment.kind}).`
-            : 'Use the default cloud environment.',
+            ? `Use the Cosmos environment: ${environment.name} (${environment.kind}).`
+            : 'Use the account default Cosmos environment.',
           transcript ? `Conversation so far:\n${transcript}` : 'Continue from this new Cosmos chat.',
         ].join('\n\n'),
         environmentKind: environment?.kind,
@@ -1563,6 +1661,61 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.post({ type: 'notice', message: 'Cosmos Advisor is setting up a web agent.' });
   }
 
+  private async deleteSession(sessionId: string): Promise<void> {
+    const saved = this.manager.listSessions().find((session) => session.id === sessionId);
+    if (!saved) {
+      this.post({ type: 'notice', message: 'That saved session is already gone.' });
+      return;
+    }
+    if (this.manager.sessionInfo.id === sessionId) {
+      await this.manager.newSession();
+    }
+    fs.rmSync(saved.storagePath, { recursive: true, force: true });
+    await this.pushInitState();
+  }
+
+  private deliverBrowserHighlight(text: string): void {
+    if (this.manager.isTurning) {
+      this.pendingBrowserHighlight = text;
+      this.post({
+        type: 'notice',
+        message: 'Circled. Auggie will use that highlight when this reply finishes.',
+      });
+      return;
+    }
+    this.post({ type: 'userEcho', text });
+    void this.manager.sendPrompt(text, []);
+  }
+
+  private async enableSharedBrowser(url?: string): Promise<void> {
+    const typed = url?.trim() ?? '';
+    if (typed) {
+      await this.saveChatConfig('gitlabUrl', typed);
+    }
+    this.sharedBrowser = true;
+    await this.saveChatConfig('sharedBrowser', true);
+    this.manager.updateSettings({ sharedBrowser: true });
+    const detail = await openSharedBrowser(typed || getConfig().gitlabUrl);
+    this.post({ type: 'notice', message: detail });
+    await this.pushInitState();
+  }
+
+  private async commentOnScreen(): Promise<void> {
+    await this.openView();
+    const active = activeFileInfo();
+    const git = await readGitOverview(this.manager.workspaceRoot);
+    const prompt = [
+      'Comment on what I have open. Point out the issues and the next useful step.',
+      active ? `Active file: ${active.path}` : 'No editor file is open.',
+      git,
+      this.sharedBrowser
+        ? 'The shared browser tab is open in this window. Use vscode_browser_read and follow any laser circle.'
+        : 'No editor browser tab has been opened from Auggie.',
+    ].join('\n\n');
+    this.post({ type: 'userEcho', text: prompt });
+    await this.manager.sendPrompt(prompt, []);
+  }
+
   private async openCosmosSession(agentId: string): Promise<void> {
     this.surface = 'cosmos';
     this.cloudMode = true;
@@ -1573,6 +1726,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     if (this.auth.phase === 'ok') {
       await this.manager.restart();
     }
+    await this.openView();
     await this.pushInitState();
   }
 
@@ -1608,7 +1762,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.pushInitState();
   }
 
-  connectWebview(webview: vscode.Webview, surface: 'chat' | 'control'): vscode.Disposable {
+  connectWebview(webview: vscode.Webview, surface: 'chat' | 'control' | 'status'): vscode.Disposable {
     webview.options = {
       enableScripts: true,
       localResourceRoots: [this.extensionUri],
@@ -1680,7 +1834,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.handleMessage({ type: 'installCli' });
   }
 
-  private getHtml(webview: vscode.Webview, surface: 'chat' | 'control' = 'chat'): string {
+  private getHtml(webview: vscode.Webview, surface: 'chat' | 'control' | 'status' = 'chat'): string {
     const scriptUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.extensionUri, 'dist', 'webview.js'),
     );

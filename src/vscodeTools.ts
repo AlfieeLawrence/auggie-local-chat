@@ -1,4 +1,6 @@
 import * as vscode from 'vscode';
+import { checkoutGitBranch, readGitOverview } from './gitInfo';
+import { browserClick, browserGo, browserRead, browserType } from './sharedBrowser';
 
 function truncate(text: string, max = 8000): string {
   if (text.length <= max) {
@@ -166,6 +168,66 @@ export async function createVscodeTools(hooks?: {
     },
   });
 
+  const vscode_browser_read = tool({
+    description:
+      'Read the shared VS Code browser tab: title, URL, visible text, and the latest laser circle. You and the user share this one page.',
+    inputSchema: z.object({}),
+    execute: async () => jsonResult({ ok: true, page: await browserRead() }),
+  });
+
+  const vscode_browser_go = tool({
+    description: 'Open an address in the shared VS Code browser tab. Use about:blank for a blank page.',
+    inputSchema: z.object({
+      url: z.string().describe('http(s) address, or about:blank'),
+    }),
+    execute: async ({ url }) => jsonResult({ ok: true, message: await browserGo(url) }),
+  });
+
+  const vscode_browser_click = tool({
+    description:
+      'Click the shared browser. x and y are percentages of the page, 0 at the top-left. Use the laser circle percentages when the user highlighted a target.',
+    inputSchema: z.object({
+      xPercent: z.number().describe('0 to 100 from the left'),
+      yPercent: z.number().describe('0 to 100 from the top'),
+    }),
+    execute: async ({ xPercent, yPercent }) =>
+      jsonResult({ ok: true, message: await browserClick(xPercent, yPercent) }),
+  });
+
+  const vscode_browser_type = tool({
+    description: 'Type text into the shared browser at the current focus.',
+    inputSchema: z.object({
+      text: z.string(),
+    }),
+    execute: async ({ text }) => jsonResult({ ok: true, message: await browserType(text) }),
+  });
+
+  const vscode_git_overview = tool({
+    description:
+      'Show the git branch, short status, and worktrees for the open workspace. Use this before switching branches.',
+    inputSchema: z.object({}),
+    execute: async () => {
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
+      return jsonResult({ ok: true, overview: await readGitOverview(cwd) });
+    },
+  });
+
+  const vscode_git_checkout = tool({
+    description:
+      'Switch the open workspace to another local git branch. Use only when the user asks to change branch.',
+    inputSchema: z.object({
+      branch: z.string().describe('Local branch name to check out'),
+    }),
+    execute: async ({ branch }) => {
+      const cwd = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      if (!cwd) {
+        return jsonResult({ ok: false, message: 'No folder is open.' });
+      }
+      const message = await checkoutGitBranch(cwd, branch);
+      return jsonResult({ ok: !/error|failed|not accepted/i.test(message), message });
+    },
+  });
+
   const vscode_move_session = tool({
     description:
       'Move this Auggie chat to another VS Code workspace folder. Use when the user asks to continue, transfer, or move the session and gives a folder path. This reloads VS Code into that folder and carries the session notes.',
@@ -187,6 +249,12 @@ export async function createVscodeTools(hooks?: {
     vscode_get_diagnostics,
     vscode_open_file,
     vscode_pin_file,
+    vscode_browser_read,
+    vscode_browser_go,
+    vscode_browser_click,
+    vscode_browser_type,
+    vscode_git_overview,
+    vscode_git_checkout,
     vscode_get_workspace_info,
     vscode_move_session,
   };

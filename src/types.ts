@@ -181,6 +181,8 @@ export type WebviewToExtensionMessage =
   | { type: 'setSurface'; surface: 'local' | 'cosmos' }
   | { type: 'setCosmosEnvironment'; environmentId: string }
   | { type: 'setCosmosProject'; projectId: string }
+  | { type: 'createCosmosEnvironment' }
+  | { type: 'createCosmosProject' }
   | { type: 'setCosmosExpert'; expertId: string }
   | { type: 'setCosmosAgent'; agentId: string }
   | { type: 'setCosmosPrivate'; enabled: boolean }
@@ -189,6 +191,9 @@ export type WebviewToExtensionMessage =
   | { type: 'refreshCosmos' }
   | { type: 'connectIntegration'; integrationId: string }
   | { type: 'setupWebAgent' }
+  | { type: 'openSharedBrowser'; url?: string }
+  | { type: 'commentOnScreen' }
+  | { type: 'deleteSession'; sessionId: string }
   | { type: 'pushChatToCosmos'; sessionId?: string }
   | { type: 'openCosmosSession'; agentId: string }
   | { type: 'openSession'; sessionId: string }
@@ -208,6 +213,7 @@ export type ExtensionToWebviewMessage =
       permissionProfile: PermissionProfile;
       sandboxTerminal: boolean;
       sharedBrowser: boolean;
+      gitlabUrl: string;
       cloudMode: boolean;
       surface: 'local' | 'cosmos';
       enableToolSearch: boolean;

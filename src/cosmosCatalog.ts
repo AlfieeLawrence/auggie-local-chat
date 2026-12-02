@@ -1,4 +1,5 @@
 import * as fs from 'fs';
+import * as os from 'os';
 import * as path from 'path';
 import { runAuggie } from './cliRunner';
 import type {
@@ -70,6 +71,24 @@ export async function listCosmosExperts(auggiePath: string): Promise<CosmosExper
     .filter((item): item is CosmosExpert => item !== null);
 }
 
+export async function getDefaultCosmosEnvironment(auggiePath: string): Promise<CosmosEnvironment | null> {
+  const result = await runAuggie(['cloud', 'environment', 'get-default'], {
+    auggiePath,
+    timeoutMs: 20000,
+  });
+  const text = `${result.stdout}\n${result.stderr}`;
+  if (/no default/i.test(text)) {
+    return null;
+  }
+  const id = text.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i)?.[0] ?? '';
+  if (!id) {
+    return null;
+  }
+  const kind = /kind=(\S+)/i.exec(text)?.[1] ?? 'base';
+  const named = /(?:^|\s)name[=:]\s*([^\n]+)/i.exec(text)?.[1]?.trim();
+  return { id, name: named || 'Default environment', kind, visibility: '' };
+}
+
 export async function listCosmosEnvironments(options: {
   auggiePath: string;
   personalOnly: boolean;
@@ -124,6 +143,88 @@ export async function listCosmosProjects(auggiePath: string): Promise<CosmosProj
       return { id, name: String(row.name ?? id) };
     })
     .filter((item): item is CosmosProject => item !== null);
+}
+
+function cosmosDisplayName(name: string): string | null {
+  const trimmed = name.trim().replace(/\s+/g, ' ');
+  if (!trimmed || trimmed.length > 60 || /[\r\n"]/.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+function cosmosSlug(name: string): string {
+  const slug = name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || 'environment';
+}
+
+export async function createCosmosProject(options: {
+  auggiePath: string;
+  name: string;
+}): Promise<{ id: string; name: string; detail: string }> {
+  const name = cosmosDisplayName(options.name);
+  if (!name) {
+    return { id: '', name: '', detail: 'Use a short name without quotes or line breaks.' };
+  }
+  const result = await runAuggie(['cloud', 'project', 'create', name, '--json'], {
+    auggiePath: options.auggiePath,
+    timeoutMs: 30000,
+  });
+  const parsed = asRecord(parseJson(result.stdout));
+  const nested = asRecord(parsed?.project);
+  const id = String(parsed?.projectId ?? nested?.projectId ?? parsed?.id ?? '').trim();
+  const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 400);
+  if (result.code !== 0) {
+    return { id: '', name, detail: detail || `Could not create ${name}.` };
+  }
+  return { id, name, detail: detail || `Created file location ${name}.` };
+}
+
+export async function createCosmosEnvironment(options: {
+  auggiePath: string;
+  name: string;
+}): Promise<{ name: string; detail: string }> {
+  const displayName = cosmosDisplayName(options.name);
+  if (!displayName) {
+    return { name: '', detail: 'Use a short name without quotes or line breaks.' };
+  }
+  const slug = cosmosSlug(displayName);
+  const yaml = [
+    'apiVersion: poseidon.augmentcode.com/v1alpha1',
+    'kind: EnvironmentBundle',
+    'metadata:',
+    `  name: ${slug}`,
+    '  tags: {}',
+    'spec:',
+    '  environment:',
+    `    displayName: ${JSON.stringify(displayName)}`,
+    '    visibility: user',
+    '    baseImage: dist.augmentcode.com/cosmos/cosmos-default:latest',
+    '    refreshEnabled: false',
+    '    repos: []',
+    '    environmentVariables: []',
+    '',
+  ].join('\n');
+  const file = path.join(os.tmpdir(), `auggie-env-${slug}-${Date.now()}.yaml`);
+  fs.writeFileSync(file, yaml, 'utf8');
+  try {
+    const result = await runAuggie(['cloud', 'environment', 'apply', '-f', file], {
+      auggiePath: options.auggiePath,
+      timeoutMs: 180000,
+    });
+    const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (result.code !== 0) {
+      return { name: displayName, detail: detail || `Could not create ${displayName}.` };
+    }
+    return { name: displayName, detail: detail || `Created environment ${displayName}.` };
+  } finally {
+    fs.rmSync(file, { force: true });
+  }
 }
 
 export async function listCosmosIntegrations(auggiePath: string): Promise<CosmosIntegration[]> {

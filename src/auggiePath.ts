@@ -33,6 +33,7 @@ export function resolveAuggiePath(configured: string): string {
   const home = os.homedir();
   candidates.push(
     path.join(home, '.npm-global', 'lib', 'node_modules', '@augmentcode', 'auggie', 'auggie-v2.mjs'),
+    path.join('/opt/homebrew/lib/node_modules/@augmentcode/auggie/auggie-v2.mjs'),
     path.join('/usr/local/lib/node_modules/@augmentcode/auggie/auggie-v2.mjs'),
     path.join('/usr/lib/node_modules/@augmentcode/auggie/auggie-v2.mjs'),
   );

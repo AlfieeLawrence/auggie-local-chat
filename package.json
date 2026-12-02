@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Copilot-style chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "augment-local",
   "engines": {
     "vscode": "^1.90.0"
@@ -28,6 +28,13 @@
           "title": "Auggie Chat",
           "icon": "media/icon.svg"
         }
+      ],
+      "panel": [
+        {
+          "id": "auggie-status-container",
+          "title": "Auggie",
+          "icon": "media/icon.svg"
+        }
       ]
     },
     "views": {
@@ -36,6 +43,14 @@
           "type": "webview",
           "id": "auggieChat.controlView",
           "name": "Settings",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "auggie-status-container": [
+        {
+          "type": "webview",
+          "id": "auggieChat.statusView",
+          "name": "Usage",
           "icon": "media/icon.svg"
         }
       ],
@@ -211,7 +226,12 @@
         "auggieChat.sharedBrowser": {
           "type": "boolean",
           "default": false,
-          "description": "Attach a headed Playwright shared browser via MCP so the agent can see pages and drive menus/clicks. Requires network for first-time npx install of @playwright/mcp."
+          "description": "Remember that a browser tab inside VS Code is in use. Opening it does not launch an external Chrome window."
+        },
+        "auggieChat.gitlabUrl": {
+          "type": "string",
+          "default": "",
+          "description": "GitLab address to open in the editor browser, including a self-hosted URL such as https://gitlab.example.com."
         },
         "auggieChat.permissionProfile": {
           "type": "string",

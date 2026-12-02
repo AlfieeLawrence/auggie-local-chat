@@ -260,24 +260,6 @@ export function listConfiguredMcpServers(): McpServerStatus[] {
   return discoverMcpServers().statuses;
 }
 
-/** Playwright MCP: headed browser the agent can see and drive through menus/pages. */
-export function sharedBrowserMcpServer(): RawMcpServer {
-  const isWin = process.platform === 'win32';
-  return {
-    command: isWin ? 'npx.cmd' : 'npx',
-    args: [
-      '-y',
-      '@playwright/mcp@latest',
-      '--browser',
-      'chrome',
-      '--viewport-size',
-      '1280x800',
-      '--session-name',
-      'Auggie Shared Browser',
-    ],
-  };
-}
-
 /**
  * Write a merged mcpServers JSON for `auggie --mcp-config <file>`.
  * Includes Augment + IDE/extension MCP (postgres, bolt/neo4j, memgraph, localhost, …).
@@ -290,19 +272,7 @@ export function writeMergedMcpConfigFile(
   statuses: McpServerStatus[];
 } {
   const { merged, statuses } = discoverMcpServers();
-  if (options?.sharedBrowser) {
-    // Prefer our headed shared-browser server unless the user already defined one.
-    if (!merged.playwright && !merged['shared-browser'] && !merged.browser) {
-      merged['auggie-shared-browser'] = sharedBrowserMcpServer();
-      statuses.push({
-        name: 'auggie-shared-browser',
-        source: 'unknown',
-        transport: 'stdio',
-        detail: 'Playwright headed browser · shared session',
-      });
-      statuses.sort((a, b) => a.name.localeCompare(b.name));
-    }
-  }
+  void options;
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(targetPath, JSON.stringify({ mcpServers: merged }, null, 2), 'utf8');
