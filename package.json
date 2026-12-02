@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Agentic chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.5.0",
+  "version": "0.5.2",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -257,6 +257,12 @@
           "type": "boolean",
           "default": true,
           "description": "Automatically attach the active editor file path as context."
+        },
+        "auggieChat.usdPerCredit": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "description": "USD price of one Augment credit for estimated spend in the Credits panel. Leave 0 to show credits only (model catalog $/M token rates still appear as reference)."
         },
         "auggieChat.cloudMode": {
           "type": "boolean",

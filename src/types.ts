@@ -157,6 +157,20 @@ export interface AgentChangeReview {
   subtaskTitle?: string;
 }
 
+export interface ModelCreditBreakdown {
+  modelId: string;
+  modelLabel: string;
+  provider?: string;
+  credits: number;
+  turns: number;
+  shareOfTotal: number;
+  inputPricePerMillion?: number;
+  outputPricePerMillion?: number;
+  /** Estimated USD when `auggieChat.usdPerCredit` is set. */
+  estimatedUsd?: number | null;
+  rateNote?: string;
+}
+
 export interface CreditSummary {
   sessionCredits: number | null;
   sessionUnit: string;
@@ -166,6 +180,9 @@ export interface CreditSummary {
   trackedSessions: number;
   updatedAt: string;
   note: string;
+  byModel: ModelCreditBreakdown[];
+  totalEstimatedUsd: number | null;
+  usdPerCredit: number | null;
 }
 
 export interface CosmosEnvironment {

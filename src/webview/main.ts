@@ -183,7 +183,11 @@ const state = {
     trackedSessions: 0,
     updatedAt: '',
     note: 'Credits update from auggie session stats after each reply.',
+    byModel: [],
+    totalEstimatedUsd: null,
+    usdPerCredit: null,
   } as CreditSummary,
+  usageExpandedModelId: '' as string,
   auth: {
     phase: 'checking',
     cliInstalled: false,
@@ -580,6 +584,14 @@ function mountChat(): void {
   sendBtn.addEventListener('click', () => {
     if (state.streaming) {
       post({ type: 'cancelPrompt' });
+      // Hard recovery if the host never clears busy (hung model switch / soft cancel).
+      window.setTimeout(() => {
+        if (!state.streaming) {
+          return;
+        }
+        state.escalationHold = false;
+        setStreaming(false);
+      }, 2500);
     } else {
       void submit();
     }
@@ -627,6 +639,10 @@ function mountChat(): void {
     if (event.key === 'Escape') {
       closeSessionMenu();
     }
+  });
+  document.getElementById('history-popover')?.addEventListener('click', (event) => {
+    // Keep outside-click close from racing after innerHTML rebuilds (archived toggle, Select).
+    event.stopPropagation();
   });
   document.addEventListener('click', (event) => {
     const target = event.target as Node;
@@ -912,12 +928,47 @@ function runPromptMenuAction(item: PromptMenuItem): void {
   input.focus();
 }
 
+function appendDismissibleBanner(
+  feed: HTMLElement,
+  className: string,
+  message: string,
+  dataset?: Record<string, string>,
+): HTMLDivElement {
+  const banner = el('div', `${className} dismissible-banner`) as HTMLDivElement;
+  if (dataset) {
+    for (const [key, value] of Object.entries(dataset)) {
+      banner.dataset[key] = value;
+    }
+  }
+  const text = el('div', 'dismissible-banner-text', message);
+  const close = el('button', 'dismissible-banner-close', '×') as HTMLButtonElement;
+  close.type = 'button';
+  close.title = 'Dismiss';
+  close.setAttribute('aria-label', 'Dismiss');
+  close.addEventListener('click', (event) => {
+    event.stopPropagation();
+    banner.remove();
+  });
+  banner.append(text, close);
+  feed.appendChild(banner);
+  return banner;
+}
+
+function setDismissibleBannerText(banner: HTMLDivElement, message: string): void {
+  const text = banner.querySelector('.dismissible-banner-text');
+  if (text) {
+    text.textContent = message;
+    return;
+  }
+  banner.textContent = message;
+}
+
 function showInlineNotice(message: string): void {
   const feed = document.getElementById('feed');
   if (!feed) {
     return;
   }
-  feed.appendChild(el('div', 'notice-banner', message));
+  appendDismissibleBanner(feed, 'notice-banner', message);
   scrollFeed();
 }
 
@@ -1137,6 +1188,104 @@ function formatCredits(value: number | null, unit: string): string {
   return `${rounded} ${label}`;
 }
 
+function formatUsd(value: number | null | undefined): string {
+  if (value == null || !Number.isFinite(value)) {
+    return '';
+  }
+  return value.toLocaleString(undefined, {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 4,
+  });
+}
+
+function appendCreditBreakdown(host: HTMLElement): void {
+  const totalRow = el('div', 'settings-value-row credit-total-row');
+  totalRow.append(
+    el('span', 'grow', 'Total tracked'),
+    el('strong', undefined, formatCredits(state.usage.overallCredits, state.usage.overallUnit)),
+  );
+  host.appendChild(totalRow);
+  if (state.usage.totalEstimatedUsd != null) {
+    const costRow = el('div', 'settings-value-row');
+    costRow.append(
+      el('span', 'grow', 'Estimated spend'),
+      el('strong', undefined, formatUsd(state.usage.totalEstimatedUsd)),
+    );
+    host.appendChild(costRow);
+  }
+  const thisChat = el('div', 'settings-value-row');
+  thisChat.append(
+    el('span', 'grow', 'This chat'),
+    el('span', undefined, formatCredits(state.usage.sessionCredits, state.usage.sessionUnit)),
+  );
+  host.appendChild(thisChat);
+
+  const models = state.usage.byModel ?? [];
+  if (!models.length) {
+    host.appendChild(
+      el(
+        'div',
+        'cosmos-hint',
+        'Per-model totals appear after replies land. Set auggieChat.usdPerCredit to estimate USD spend.',
+      ),
+    );
+  } else {
+    const list = el('div', 'credit-model-list');
+    for (const model of models) {
+      const open = state.usageExpandedModelId === model.modelId;
+      const row = el('button', `credit-model-row${open ? ' open' : ''}`) as HTMLButtonElement;
+      row.type = 'button';
+      const title = el('div', 'credit-model-title');
+      title.append(
+        el('strong', undefined, model.modelLabel || model.modelId),
+        el(
+          'span',
+          'muted',
+          `${formatCredits(model.credits, state.usage.overallUnit)}${
+            model.estimatedUsd != null ? ` · ${formatUsd(model.estimatedUsd)}` : ''
+          }`,
+        ),
+      );
+      row.appendChild(title);
+      if (open) {
+        const detail = el('div', 'credit-model-detail');
+        detail.append(
+          el(
+            'div',
+            'cosmos-hint',
+            `${model.turns} turn${model.turns === 1 ? '' : 's'} · ${Math.round(model.shareOfTotal * 100)}% of tracked credits`,
+          ),
+          el('div', 'cosmos-hint', model.rateNote || 'No catalog rate on file'),
+        );
+        if (model.provider) {
+          detail.appendChild(el('div', 'cosmos-hint', model.provider));
+        }
+        row.appendChild(detail);
+      }
+      row.addEventListener('click', () => {
+        state.usageExpandedModelId =
+          state.usageExpandedModelId === model.modelId ? '' : model.modelId;
+        if (app.dataset.surface === 'control') {
+          renderControl();
+        } else {
+          renderStatus();
+        }
+      });
+      list.appendChild(row);
+    }
+    host.appendChild(list);
+  }
+
+  host.appendChild(
+    el(
+      'div',
+      'cosmos-hint',
+      `${state.usage.trackedSessions} session${state.usage.trackedSessions === 1 ? '' : 's'} · ${state.usage.note}`,
+    ),
+  );
+}
+
 function compactNumber(value: number): string {
   if (!Number.isFinite(value) || value <= 0) {
     return '0';
@@ -1314,25 +1463,11 @@ function renderStatus(): void {
 
   const creditSection = el('section', 'settings-section');
   creditSection.appendChild(el('div', 'settings-label', 'CREDITS'));
-  const thisChat = el('div', 'settings-value-row');
-  thisChat.append(
-    el('span', 'grow', 'This chat'),
-    el('span', undefined, formatCredits(state.usage.sessionCredits, state.usage.sessionUnit)),
-  );
-  const overall = el('div', 'settings-value-row');
-  overall.append(
-    el('span', 'grow', 'All tracked chats'),
-    el('span', undefined, formatCredits(state.usage.overallCredits, state.usage.overallUnit)),
-  );
-  const creditMeta = el(
-    'div',
-    'credit-note',
-    `${state.usage.trackedSessions} session${state.usage.trackedSessions === 1 ? '' : 's'} · ${state.usage.note}`,
-  );
+  appendCreditBreakdown(creditSection);
   const refreshCredits = el('button', 'text-button', 'Refresh usage');
   refreshCredits.type = 'button';
   refreshCredits.addEventListener('click', () => post({ type: 'refreshUsage' }));
-  creditSection.append(thisChat, overall, creditMeta, refreshCredits);
+  creditSection.appendChild(refreshCredits);
   strip.appendChild(creditSection);
 
   const integrations = el('section', 'settings-section');
@@ -1650,10 +1785,16 @@ function setComposerEnabled(enabled: boolean): void {
       : 'Ask Auggie anything…';
   }
   if (send) {
-    send.disabled = !available;
-    send.title = pendingReview ? 'Review the staged file changes to continue' : 'Send message (Enter)';
+    // Keep Stop clickable while streaming, even if a review is pending.
+    send.disabled = state.streaming ? false : !available;
+    send.title = state.streaming
+      ? 'Stop response'
+      : pendingReview
+        ? 'Review the staged file changes to continue'
+        : 'Send message (Enter)';
   }
-  composer?.classList.toggle('disabled', !available);
+  // Don't blanket-disable the composer while streaming — Stop must remain clickable.
+  composer?.classList.toggle('disabled', !available && !state.streaming);
 }
 
 function clearFeed(showEmpty: boolean): void {
@@ -2152,7 +2293,12 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.contextUsage = msg.contextUsage;
       state.session = msg.session;
       if (msg.usage) {
-        state.usage = msg.usage;
+        state.usage = {
+          ...msg.usage,
+          byModel: msg.usage.byModel ?? [],
+          totalEstimatedUsd: msg.usage.totalEstimatedUsd ?? null,
+          usdPerCredit: msg.usage.usdPerCredit ?? null,
+        };
       }
       if (msg.sessions) {
         state.sessions = msg.sessions;
@@ -2203,7 +2349,12 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       break;
 
     case 'usageUpdated':
-      state.usage = msg.usage;
+      state.usage = {
+        ...msg.usage,
+        byModel: msg.usage.byModel ?? [],
+        totalEstimatedUsd: msg.usage.totalEstimatedUsd ?? null,
+        usdPerCredit: msg.usage.usdPerCredit ?? null,
+      };
       if (state.settingsOpen) {
         renderStatus();
       }
@@ -2226,7 +2377,9 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'cosmosUpdated':
       state.cosmos = msg.cosmos;
-      renderHistoryMenu();
+      if (state.historyOpen) {
+        renderHistoryMenu();
+      }
       if (state.controlsOpen) {
         renderControlsMenu();
       }
@@ -2257,7 +2410,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.cosmos = { ...state.cosmos, status: msg.message };
       if (app.dataset.surface !== 'control') {
         const feed = ensureFeedClearEmpty();
-        feed.appendChild(el('div', 'notice-banner', msg.message));
+        appendDismissibleBanner(feed, 'notice-banner', msg.message);
         scrollFeed();
       }
       break;
@@ -2582,13 +2735,12 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (isAcpStartFailure) {
         let banner = feed.querySelector<HTMLDivElement>('.error-banner[data-acp-start="1"]');
         if (!banner) {
-          banner = el('div', 'error-banner') as HTMLDivElement;
-          banner.dataset.acpStart = '1';
-          feed.appendChild(banner);
+          banner = appendDismissibleBanner(feed, 'error-banner', msg.message, { acpStart: '1' });
+        } else {
+          setDismissibleBannerText(banner, msg.message);
         }
-        banner.textContent = msg.message;
       } else {
-        feed.appendChild(el('div', 'error-banner', msg.message));
+        appendDismissibleBanner(feed, 'error-banner', msg.message);
       }
       if (!state.escalationHold) {
         setStreaming(false);
@@ -2686,8 +2838,8 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
   addSessionMenuItem(menu, 'Open', () => {
     state.historyOpen = false;
     renderHistoryMenu();
+    clearFeed(false);
     if (kind === 'local') {
-      clearFeed(false);
       post({ type: 'openSession', sessionId: id });
       return;
     }
@@ -2695,13 +2847,9 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
   });
 
   if (kind === 'local') {
-    const current = state.sessions.find((session) => session.id === id);
     addSessionMenuItem(menu, 'Rename', () => {
-      const next = window.prompt('Rename chat', current?.title || 'New chat');
-      if (next === null) {
-        return;
-      }
-      post({ type: 'renameSession', sessionId: id, title: next });
+      // Host shows the rename input — webview prompt/confirm is unsupported.
+      post({ type: 'renameSession', sessionId: id, title: '' });
     });
     addSessionMenuItem(menu, 'Duplicate', () => {
       state.historyOpen = false;
@@ -2726,30 +2874,18 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
       'Delete',
       () => {
         const isCurrent = id === state.session.id;
-        const ok = window.confirm(
-          isCurrent
-            ? 'Delete this chat? The current conversation will be closed and a new empty chat will open.'
-            : 'Delete this saved chat permanently? This cannot be undone.',
-        );
-        if (!ok) {
-          return;
-        }
         if (isCurrent) {
           clearFeed(false);
         }
         state.selectedLocalIds.delete(id);
+        // Host confirms with a native modal — webview confirm is unsupported.
         post({ type: 'deleteSession', sessionId: id });
       },
       { danger: true },
     );
   } else {
-    const agent = state.cosmos.agents.find((item) => item.id === id);
     addSessionMenuItem(menu, 'Rename', () => {
-      const next = window.prompt('Rename Cosmos chat', agent?.name || 'Cosmos chat');
-      if (next === null) {
-        return;
-      }
-      post({ type: 'renameCosmosSession', agentId: id, name: next });
+      post({ type: 'renameCosmosSession', agentId: id, name: '' });
     });
     addSessionMenuItem(menu, agent?.pinned ? 'Unpin' : 'Pin', () => {
       post({
@@ -2773,12 +2909,6 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
       menu,
       'Delete',
       () => {
-        const ok = window.confirm(
-          'Delete this Cosmos chat permanently? This removes it from your Augment account.',
-        );
-        if (!ok) {
-          return;
-        }
         state.selectedCosmosIds.delete(id);
         post({ type: 'deleteCosmosSession', agentId: id });
       },
@@ -2926,14 +3056,6 @@ function appendLocalSessionGroups(container: HTMLElement, deletable = false): vo
         remove.type = 'button';
         remove.addEventListener('click', () => {
           const isCurrent = session.id === state.session.id;
-          const ok = window.confirm(
-            isCurrent
-              ? 'Delete this chat? The current conversation will be closed and a new empty chat will open.'
-              : 'Delete this saved chat permanently? This cannot be undone.',
-          );
-          if (!ok) {
-            return;
-          }
           if (isCurrent) {
             clearFeed(false);
           }
@@ -3052,6 +3174,7 @@ function appendCosmosSessionGroups(container: HTMLElement): void {
         }
         state.historyOpen = false;
         renderHistoryMenu();
+        clearFeed(false);
         post({ type: 'openCosmosSession', agentId: agent.id });
       });
       button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'cosmos', agent.id));
@@ -3132,16 +3255,7 @@ function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'):
         if (!ids.length) {
           return;
         }
-        const includesCurrent = ids.includes(state.session.id);
-        const ok = window.confirm(
-          includesCurrent
-            ? `Delete ${ids.length} chat${ids.length === 1 ? '' : 's'}, including the current conversation? A new empty chat will open.`
-            : `Delete ${ids.length} saved chat${ids.length === 1 ? '' : 's'} permanently? This cannot be undone.`,
-        );
-        if (!ok) {
-          return;
-        }
-        if (includesCurrent) {
+        if (ids.includes(state.session.id)) {
           clearFeed(false);
         }
         state.selectedLocalIds.clear();
@@ -3152,12 +3266,6 @@ function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'):
       }
       const ids = [...state.selectedCosmosIds];
       if (!ids.length) {
-        return;
-      }
-      const ok = window.confirm(
-        `Delete ${ids.length} Cosmos chat${ids.length === 1 ? '' : 's'} permanently? This removes them from your Augment account.`,
-      );
-      if (!ok) {
         return;
       }
       state.selectedCosmosIds.clear();
@@ -3616,10 +3724,19 @@ function renderStatusCard(): void {
   );
   const allRow = el('div', 'usage-row');
   allRow.append(
-    el('span', undefined, 'All tracked chats'),
+    el('span', undefined, 'Total tracked'),
     el('span', undefined, formatCredits(state.usage.overallCredits, state.usage.overallUnit)),
   );
-  card.append(chatRow, allRow, el('div', 'usage-note', lastSnippet()));
+  card.append(chatRow, allRow);
+  if (state.usage.totalEstimatedUsd != null) {
+    const spendRow = el('div', 'usage-row');
+    spendRow.append(
+      el('span', undefined, 'Estimated spend'),
+      el('span', undefined, formatUsd(state.usage.totalEstimatedUsd)),
+    );
+    card.appendChild(spendRow);
+  }
+  card.appendChild(el('div', 'usage-note', lastSnippet()));
   const action = el(
     'button',
     'choice-chip selected',
@@ -4145,17 +4262,11 @@ function renderControl(): void {
   scroll.appendChild(savedCard);
 
   const creditCard = controlCard('CREDITS');
-  creditCard.appendChild(
-    el(
-      'div',
-      'cosmos-hint',
-      `This chat ${formatCredits(state.usage.sessionCredits, state.usage.sessionUnit)} · All tracked chats ${formatCredits(state.usage.overallCredits, state.usage.overallUnit)}`,
-    ),
-  );
+  appendCreditBreakdown(creditCard);
   const refreshCredits = el('button', 'text-button', 'Refresh usage');
   refreshCredits.type = 'button';
   refreshCredits.addEventListener('click', () => post({ type: 'refreshUsage' }));
-  creditCard.append(refreshCredits, el('div', 'cosmos-hint', state.usage.note));
+  creditCard.appendChild(refreshCredits);
   scroll.appendChild(creditCard);
 
   const account = controlCard('ACCOUNT');

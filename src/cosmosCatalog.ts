@@ -89,31 +89,94 @@ export async function getDefaultCosmosEnvironment(auggiePath: string): Promise<C
   return { id, name: named || 'Default environment', kind, visibility: '' };
 }
 
+function parseEnvironmentRows(text: string): CosmosEnvironment[] {
+  const parsed = parseJson(text);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : (asRecord(parsed)?.environments as unknown[] | undefined) ??
+      (asRecord(parsed)?.items as unknown[] | undefined) ??
+      [];
+  if (Array.isArray(rows) && rows.length) {
+    return rows
+      .map((item) => {
+        const row = asRecord(item);
+        if (!row) {
+          return null;
+        }
+        const id = String(row.id ?? row.environmentId ?? row.name ?? '').trim();
+        if (!id) {
+          return null;
+        }
+        return {
+          id,
+          name: String(row.displayName ?? row.name ?? id),
+          kind: String(row.kind ?? row.baseImage ?? 'environment'),
+          visibility: String(row.visibility ?? row.scope ?? ''),
+        };
+      })
+      .filter((item): item is CosmosEnvironment => item !== null);
+  }
+
+  const environments: CosmosEnvironment[] = [];
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || /^no environments/i.test(trimmed)) {
+      continue;
+    }
+    const match =
+      /^(\S+):\s+(.+?)\s+kind=(\S+)\b(.*)$/.exec(trimmed) ||
+      /^([0-9a-f-]{36})\s+(.+?)(?:\s+kind=(\S+))?(.*)$/i.exec(trimmed) ||
+      /^(\S+)\s{2,}(.+)$/.exec(trimmed);
+    if (!match) {
+      continue;
+    }
+    const visibility = /visibility=(\S+)/.exec(match[4] ?? '')?.[1] ?? '';
+    environments.push({
+      id: match[1],
+      name: match[2].trim(),
+      kind: match[3] || 'environment',
+      visibility,
+    });
+  }
+  return environments;
+}
+
 export async function listCosmosEnvironments(options: {
   auggiePath: string;
   personalOnly: boolean;
 }): Promise<CosmosEnvironment[]> {
-  const args = ['cloud', 'environment', 'list'];
+  const attempts: string[][] = [];
   if (options.personalOnly) {
-    args.push('--scope', 'personal');
+    attempts.push(['cloud', 'environment', 'list', '--scope', 'personal']);
+    attempts.push(['cloud', 'environment', 'list', '--owned-only']);
   }
-  const result = await runAuggie(args, {
-    auggiePath: options.auggiePath,
-    timeoutMs: 30000,
-  });
+  attempts.push(['cloud', 'environment', 'list']);
+  attempts.push(['cloud', 'environment', 'list', '--include-deleted']);
+
+  const seen = new Set<string>();
   const environments: CosmosEnvironment[] = [];
-  for (const line of result.stdout.split(/\r?\n/)) {
-    const match = /^(\S+):\s+(.+?)\s+kind=(\S+)\b(.*)$/.exec(line.trim());
-    if (!match) {
-      continue;
-    }
-    const visibility = /visibility=(\S+)/.exec(match[4])?.[1] ?? '';
-    environments.push({
-      id: match[1],
-      name: match[2],
-      kind: match[3],
-      visibility,
+  for (const args of attempts) {
+    const result = await runAuggie(args, {
+      auggiePath: options.auggiePath,
+      timeoutMs: 30000,
     });
+    for (const env of parseEnvironmentRows(`${result.stdout}\n${result.stderr}`)) {
+      if (seen.has(env.id)) {
+        continue;
+      }
+      seen.add(env.id);
+      environments.push(env);
+    }
+    if (environments.length) {
+      break;
+    }
+  }
+
+  if (!environments.length) {
+    const fallback = await getDefaultCosmosEnvironment(options.auggiePath);
+    if (fallback) {
+      environments.push(fallback);
+    }
   }
   return environments;
 }
@@ -261,13 +324,18 @@ export async function uploadCosmosFile(options: {
   localPath: string;
   remotePath: string;
 }): Promise<void> {
+  // CLI rejects absolute VFS paths ("VFS path must be relative").
+  const vfsPath = options.remotePath.replace(/^\/+/, '').replace(/\\/g, '/').trim();
+  if (!vfsPath || vfsPath.includes('..')) {
+    throw new Error('VFS path must be a relative path without parent segments.');
+  }
   const result = await runAuggie(
     [
       'cloud',
       'vfs',
       'put',
       options.localPath,
-      options.remotePath,
+      vfsPath,
       '--filesystem-id',
       'user',
       '--overwrite',
@@ -664,6 +732,37 @@ function extractConversation(filePath: string): string {
     return body.slice(-12000);
   }
   return `Cosmos session file: ${filePath}`;
+}
+
+/** Convert synced Cosmos transcript text into chat history messages. */
+export function parseCosmosTranscript(
+  text: string,
+): Array<{ role: 'user' | 'assistant'; text: string }> {
+  const source = text.trim();
+  if (!source) {
+    return [];
+  }
+  const messages: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  const blocks = source.split(/\n\n+/);
+  for (const block of blocks) {
+    const match = /^(user|assistant|note)\s*:\s*([\s\S]*)$/i.exec(block.trim());
+    if (!match) {
+      continue;
+    }
+    const roleRaw = match[1].toLowerCase();
+    const body = match[2].trim();
+    if (!body || roleRaw === 'note') {
+      continue;
+    }
+    messages.push({
+      role: roleRaw === 'user' ? 'user' : 'assistant',
+      text: body,
+    });
+  }
+  if (messages.length) {
+    return messages;
+  }
+  return [{ role: 'assistant', text: source.slice(0, 12000) }];
 }
 
 export async function syncCosmosSession(options: {

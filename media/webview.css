@@ -1789,6 +1789,55 @@ body.vscode-high-contrast .setup-logo {
   pointer-events: none;
 }
 
+.composer.disabled #send.stop {
+  pointer-events: auto;
+  opacity: 1;
+}
+
+.credit-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0;
+}
+
+.credit-model-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.credit-model-row:hover,
+.credit-model-row.open {
+  border-color: var(--vscode-focusBorder);
+  background: color-mix(in srgb, var(--vscode-editor-background) 70%, var(--vscode-button-background) 30%);
+}
+
+.credit-model-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.credit-model-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.credit-total-row {
+  margin-top: 2px;
+}
+
 .composer::after {
   position: absolute;
   z-index: 50;
@@ -2147,6 +2196,38 @@ body.vscode-high-contrast .setup-logo {
   color: var(--vscode-foreground);
   font-size: 12px;
   line-height: 1.4;
+}
+
+.dismissible-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.dismissible-banner-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.dismissible-banner-close {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  margin: -2px -4px 0 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.7;
+}
+
+.dismissible-banner-close:hover {
+  opacity: 1;
+  background: color-mix(in srgb, var(--vscode-foreground) 12%, transparent);
 }
 
 .surface-switch {

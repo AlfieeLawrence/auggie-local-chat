@@ -33,6 +33,7 @@ import {
   listCosmosProjects,
   pinCosmosSession as pinCosmosSessionCli,
   renameCosmosSession as renameCosmosSessionCli,
+  parseCosmosTranscript,
   syncCosmosSession,
   unarchiveCosmosSession as unarchiveCosmosSessionCli,
   unpinCosmosSession as unpinCosmosSessionCli,
@@ -81,7 +82,12 @@ import type {
   WebviewToExtensionMessage,
 } from './types';
 import { DEFAULT_AUTO_SETTINGS } from './types';
-import { collectCreditSummary, summarizeLedger } from './usageLedger';
+import {
+  collectCreditSummary,
+  recordModelCreditUsage,
+  summarizeLedger,
+  type ModelRateInfo,
+} from './usageLedger';
 
 interface StoredAgentFileChange extends AgentFileChange {
   beforeExisted: boolean;
@@ -309,7 +315,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.loadAgentChangeReviews();
     fs.writeFileSync(this.gitRulePath, GIT_IDENTITY_RULE, 'utf8');
     this.usageLedgerPath = path.join(globalStorageUri.fsPath, 'usage-ledger.json');
-    this.usage = summarizeLedger(this.usageLedgerPath, null);
+    this.usage = this.ledgerSummary(null);
     this.autoMemory = new AutoMemory(
       globalStorageUri.fsPath,
       (vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? cfg.cosmosFolder) || 'no-workspace',
@@ -823,12 +829,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await this.undoAgentTurn(msg.reviewId);
         break;
 
-      case 'cancelPrompt':
+      case 'cancelPrompt': {
+        const activeTurn = this.manager.activeTurnId;
+        if (activeTurn) {
+          this.turnCancelled.add(activeTurn);
+        }
         for (const turnId of this.lastTurnRouteById.keys()) {
           this.turnCancelled.add(turnId);
         }
+        this.pendingEscalation = undefined;
+        this.releaseEscalationHold(activeTurn ?? undefined);
         await this.manager.cancel();
         break;
+      }
 
       case 'retryWithHeavierModel':
         await this.retryWithHeavierModel(msg.turnId);
@@ -866,7 +879,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
       case 'newChat':
         this.currentChatAuggieId = null;
-        this.usage = summarizeLedger(this.usageLedgerPath, null);
+        this.usage = this.ledgerSummary(null);
         this.cosmosAgentId = '';
         await this.saveChatConfig('cosmosAgentId', '');
         this.syncRuntime();
@@ -884,7 +897,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           break;
         }
         this.currentChatAuggieId = null;
-        this.usage = summarizeLedger(this.usageLedgerPath, null);
+        this.usage = this.ledgerSummary(null);
         await this.openView();
         await this.pushInitState();
         break;
@@ -1488,9 +1501,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private remotePathFor(localPath: string, rootDir?: string): string {
-    const relative = rootDir ? path.relative(rootDir, localPath) : path.basename(localPath);
+    let relative = rootDir ? path.relative(rootDir, localPath) : path.basename(localPath);
+    // Outside the root (or absolute) → upload under the location by basename only.
+    if (
+      !relative ||
+      path.isAbsolute(relative) ||
+      relative.split(/[\\/]/).includes('..')
+    ) {
+      relative = path.basename(localPath);
+    }
     const parts = relative.split(/[\\/]/).filter((part) => part && part !== '.' && part !== '..');
-    return `/${this.locationSlug()}/${parts.join('/')}`;
+    const joined = parts.join('/') || path.basename(localPath);
+    // auggie cloud vfs put requires a relative VFS path (no leading slash).
+    return `${this.locationSlug()}/${joined}`.replace(/^\/+/, '');
   }
 
   private collectUploadFiles(dir: string, out: string[], limit: number): void {
@@ -1549,7 +1572,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             remotePath: this.remotePathFor(filePath, rootDir),
           });
         }
-        const remotePath = `/${this.locationSlug()}/${path.basename(attachment.path)}`;
+        const remotePath = `${this.locationSlug()}/${path.basename(attachment.path)}`.replace(/^\/+/, '');
         this.post({
           type: 'notice',
           message:
@@ -2130,6 +2153,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         sessionCredits,
         unit: this.usage.sessionUnit,
       });
+      if (
+        creditDelta !== null &&
+        creditDelta > 0 &&
+        route?.modelId &&
+        !isAutoSelection(route.modelId)
+      ) {
+        recordModelCreditUsage(this.usageLedgerPath, {
+          modelId: route.modelId,
+          modelLabel: route.modelLabel,
+          provider: route.provider,
+          creditDelta,
+        });
+        this.usage = this.ledgerSummary();
+        this.post({ type: 'usageUpdated', usage: this.usage });
+      }
       if (this.autoSettings.memoryEnabled && route?.autoMode) {
         await this.autoMemory.appendEvent({
           sessionId: this.manager.sessionInfo.id,
@@ -2380,6 +2418,28 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
+  private modelRateInfos(): ModelRateInfo[] {
+    return this.models.map((model) => ({
+      modelId: model.id,
+      modelLabel: model.label,
+      provider: model.provider,
+      inputPricePerMillion: model.inputPricePerMillion,
+      outputPricePerMillion: model.outputPricePerMillion,
+    }));
+  }
+
+  private configuredUsdPerCredit(): number | null {
+    const value = vscode.workspace.getConfiguration('auggieChat').get<number>('usdPerCredit', 0);
+    return typeof value === 'number' && Number.isFinite(value) && value > 0 ? value : null;
+  }
+
+  private ledgerSummary(currentChatAuggieId: string | null = this.currentChatAuggieId): CreditSummary {
+    return summarizeLedger(this.usageLedgerPath, currentChatAuggieId, {
+      rates: this.modelRateInfos(),
+      usdPerCredit: this.configuredUsdPerCredit(),
+    });
+  }
+
   private async refreshUsage(assignToCurrentChat: boolean): Promise<void> {
     if (this.usageInFlight) {
       this.usagePending = true;
@@ -2402,6 +2462,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         includeHistory: !assignToCurrentChat,
         preferSessionId: assignToCurrentChat ? this.manager.acpSessionId : null,
         allowRebindCurrentChat: !backgroundBusy,
+        rates: this.modelRateInfos(),
+        usdPerCredit: this.configuredUsdPerCredit(),
       });
       this.currentChatAuggieId = result.currentChatAuggieId;
       this.usage = result.summary;
@@ -2479,13 +2541,27 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
 
     if (isAutoSelection(this.model) && this.surface === 'cosmos' && this.cloudMode) {
-      // Prefer live switch; if the resolved model is unavailable on Cosmos, keep a clear label.
+      // Prefer live switch; if the resolved model is unavailable on Cosmos, keep a concrete catalog id.
       const stillListed = this.models.some((model) => model.id === route.modelId);
       if (!stillListed) {
+        const fallbackId = this.resolveRuntimeModel(this.model, this.runtimeModel);
+        if (!fallbackId || isAutoSelection(fallbackId)) {
+          return {
+            modelId: '',
+            modelLabel: 'Auto blocked',
+            provider: 'Provider not listed',
+            routeReason: 'No concrete model available for Cosmos Auto routing.',
+            effort: route.effort ?? this.thinkingEffort,
+            autoMode: parseAutoMode(this.model),
+            role: route.role,
+            blocked: true,
+          };
+        }
+        const fallback = this.models.find((model) => model.id === fallbackId);
         route = {
-          modelId: this.runtimeModel || this.models[0]?.id || this.model,
-          modelLabel: 'Cosmos Default',
-          provider: 'Cosmos',
+          modelId: fallbackId,
+          modelLabel: fallback?.label ?? 'Cosmos Default',
+          provider: fallback?.provider ?? 'Cosmos',
           routeReason: 'Cosmos Default · client Auto catalog miss',
           effort: route.effort ?? this.thinkingEffort,
           autoMode: parseAutoMode(this.model),
@@ -3232,10 +3308,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.cloudMode = surface === 'cosmos';
     this.pendingCosmos = false;
     await this.saveChatConfig('cloudMode', this.cloudMode);
-    if (surface === 'cosmos') {
-      this.cosmosPrivate = true;
-      await this.saveChatConfig('cosmosPrivate', true);
-    }
+    // Keep the user's Private toggle across Local↔Cosmos switches.
     this.syncRuntime();
     if (this.auth.phase === 'ok' && wasCloud !== this.cloudMode) {
       await this.manager.restart();
@@ -3403,7 +3476,29 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (this.cosmosPrivate && this.experts.length === 0) {
         this.experts = experts;
       }
-      this.environments = environments;
+      let nextEnvironments = environments;
+      if (!nextEnvironments.length) {
+        const fallback = await getDefaultCosmosEnvironment(cfg.auggiePath);
+        if (fallback) {
+          nextEnvironments = [fallback];
+        }
+      }
+      this.environments = nextEnvironments;
+      if (
+        this.cosmosEnvironmentId &&
+        !this.environments.some((item) => item.id === this.cosmosEnvironmentId)
+      ) {
+        // Keep a stale selection visible until the user picks another.
+        this.environments = [
+          {
+            id: this.cosmosEnvironmentId,
+            name: this.cosmosEnvironmentId,
+            kind: 'selected',
+            visibility: '',
+          },
+          ...this.environments,
+        ];
+      }
       this.projects = projects;
       this.agents = agents.map((agent) => {
         if (agent.location?.trim()) {
@@ -3414,12 +3509,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       });
       this.integrations = integrations;
       const expert = this.chosenExpert();
-      const personal = expert ? isPersonalVisibility(expert.visibility) : false;
       const location = this.projectLabel() || 'no file location';
       const environment = this.environmentLabel() || 'account default environment';
       this.cosmosStatus = !expert
         ? 'No Cosmos expert is available for this account yet.'
-        : `${expert.name} · ${environment} · ${location}.`;
+        : `${expert.name} · ${environment} · ${location}${
+            nextEnvironments.length ? '' : ' · no listed environments (using account default)'
+          }.`;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.cosmosStatus = `Could not load Cosmos options (${message}).`;
@@ -3578,6 +3674,22 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const titles = new Map(known.map((session) => [session.id, session.title || 'saved chat']));
     const missing = ids.filter((id) => !titles.has(id));
     const deletingCurrent = ids.includes(this.manager.sessionInfo.id);
+    const confirmLabel =
+      ids.length === 1
+        ? deletingCurrent
+          ? 'Delete this chat? The current conversation will close and a new empty chat will open.'
+          : `Delete “${titles.get(ids[0]) || 'saved chat'}” permanently? This cannot be undone.`
+        : deletingCurrent
+          ? `Delete ${ids.length} chats, including the current conversation? A new empty chat will open.`
+          : `Delete ${ids.length} saved chats permanently? This cannot be undone.`;
+    const confirmed = await vscode.window.showWarningMessage(
+      confirmLabel,
+      { modal: true },
+      'Delete',
+    );
+    if (confirmed !== 'Delete') {
+      return;
+    }
     const result = await this.manager.deleteSessions(ids);
     if (result.failed.length && !result.deleted.length) {
       this.post({
@@ -3624,7 +3736,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     this.currentChatAuggieId = null;
-    this.usage = summarizeLedger(this.usageLedgerPath, null);
+    this.usage = this.ledgerSummary(null);
     this.post({ type: 'notice', message: `Duplicated as “${copy.title}”.` });
     await this.openView();
     await this.pushInitState();
@@ -3634,6 +3746,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const ids = [...new Set(agentIds.map((id) => id.trim()).filter(Boolean))];
     if (!ids.length) {
       this.post({ type: 'notice', message: 'No Cosmos chats selected to delete.' });
+      return;
+    }
+    const confirmed = await vscode.window.showWarningMessage(
+      ids.length === 1
+        ? 'Delete this Cosmos chat permanently? This removes it from your Augment account.'
+        : `Delete ${ids.length} Cosmos chats permanently? This removes them from your Augment account.`,
+      { modal: true },
+      'Delete',
+    );
+    if (confirmed !== 'Delete') {
       return;
     }
     const cfg = getConfig();
@@ -3673,17 +3795,34 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async renameCosmosSession(agentId: string, name: string): Promise<void> {
+    let nextName = name.replace(/\s+/g, ' ').trim().slice(0, 120);
+    if (!nextName) {
+      const agent = this.agents.find((item) => item.id === agentId);
+      const typed = await vscode.window.showInputBox({
+        title: 'Rename Cosmos chat',
+        value: agent?.name || 'Cosmos chat',
+        prompt: 'New name for this Cosmos chat',
+        ignoreFocusOut: true,
+      });
+      if (typed === undefined) {
+        return;
+      }
+      nextName = typed.replace(/\s+/g, ' ').trim().slice(0, 120);
+      if (!nextName) {
+        this.post({ type: 'notice', message: 'Enter a non-empty name to rename that Cosmos chat.' });
+        return;
+      }
+    }
     const cfg = getConfig();
     const result = await renameCosmosSessionCli({
       auggiePath: cfg.auggiePath,
       agentId,
-      name,
+      name: nextName,
     });
     if (!result.ok) {
       this.post({ type: 'error', message: result.detail });
       return;
     }
-    const nextName = name.replace(/\s+/g, ' ').trim().slice(0, 120);
     this.agents = this.agents.map((agent) =>
       agent.id === agentId ? { ...agent, name: nextName || agent.name } : agent,
     );
@@ -3724,7 +3863,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async renameSession(sessionId: string, title: string): Promise<void> {
-    const renamed = this.manager.renameSession(sessionId, title);
+    let nextTitle = title.replace(/\s+/g, ' ').trim();
+    if (!nextTitle) {
+      const current = this.manager.listSessions().find((session) => session.id === sessionId);
+      const typed = await vscode.window.showInputBox({
+        title: 'Rename chat',
+        value: current?.title || 'New chat',
+        prompt: 'New title for this saved chat',
+        ignoreFocusOut: true,
+      });
+      if (typed === undefined) {
+        return;
+      }
+      nextTitle = typed.replace(/\s+/g, ' ').trim();
+    }
+    const renamed = this.manager.renameSession(sessionId, nextTitle);
     if (!renamed) {
       this.post({ type: 'notice', message: 'Enter a non-empty title to rename that chat.' });
       return;
@@ -3821,11 +3974,35 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.saveChatConfig('cloudMode', true);
     await this.saveChatConfig('cosmosAgentId', agentId);
     this.syncRuntime();
+    const cfg = getConfig();
+    const agentName = this.agents.find((agent) => agent.id === agentId)?.name || 'Cosmos chat';
+    this.post({ type: 'notice', message: `Opening “${agentName}”…` });
+    const synced = await syncCosmosSession({
+      auggiePath: cfg.auggiePath,
+      cwd: this.manager.workspaceRoot ?? undefined,
+      agentId,
+    });
+    const messages = parseCosmosTranscript(synced.text);
+    if (messages.length) {
+      this.post({ type: 'sessionHistory', messages });
+    } else {
+      this.post({ type: 'sessionHistory', messages: [] });
+    }
+    if (synced.text) {
+      this.manager.importContinuity(`[Opened Cosmos ${agentId}]\n${synced.text}`);
+    }
+    this.cosmosStatus = synced.detail;
     if (this.auth.phase === 'ok') {
       await this.manager.restart();
     }
     await this.openView();
     await this.pushInitState();
+    this.post({
+      type: 'notice',
+      message: messages.length
+        ? `Opened “${agentName}”.`
+        : `Opened “${agentName}”. ${synced.detail}`,
+    });
   }
 
   private async bringChatToLocal(agentId?: string): Promise<void> {

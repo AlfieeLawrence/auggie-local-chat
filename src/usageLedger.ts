@@ -1,7 +1,7 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { runAuggie } from './cliRunner';
-import type { CreditSummary } from './types';
+import type { CreditSummary, ModelCreditBreakdown } from './types';
 
 interface LedgerEntry {
   sessionId: string;
@@ -12,8 +12,18 @@ interface LedgerEntry {
   updatedAt: string;
 }
 
+interface ModelLedgerEntry {
+  modelId: string;
+  modelLabel: string;
+  provider?: string;
+  credits: number;
+  turns: number;
+  updatedAt: string;
+}
+
 interface LedgerFile {
   sessions: Record<string, LedgerEntry>;
+  byModel?: Record<string, ModelLedgerEntry>;
 }
 
 interface SessionStats {
@@ -24,15 +34,26 @@ interface SessionStats {
   creditsUsed: number | null;
 }
 
+export interface ModelRateInfo {
+  modelId: string;
+  modelLabel: string;
+  provider?: string;
+  inputPricePerMillion?: number;
+  outputPricePerMillion?: number;
+}
+
 function readLedger(ledgerPath: string): LedgerFile {
   try {
     const parsed = JSON.parse(fs.readFileSync(ledgerPath, 'utf8')) as LedgerFile;
     if (!parsed || typeof parsed !== 'object' || !parsed.sessions) {
-      return { sessions: {} };
+      return { sessions: {}, byModel: {} };
     }
-    return parsed;
+    return {
+      sessions: parsed.sessions,
+      byModel: parsed.byModel && typeof parsed.byModel === 'object' ? parsed.byModel : {},
+    };
   } catch {
-    return { sessions: {} };
+    return { sessions: {}, byModel: {} };
   }
 }
 
@@ -175,17 +196,114 @@ function remember(ledger: LedgerFile, stats: SessionStats | null): void {
   };
 }
 
-export function summarizeLedger(ledgerPath: string, currentChatAuggieId: string | null): CreditSummary {
+/** Attribute a completed turn's credit delta to a concrete model. */
+export function recordModelCreditUsage(
+  ledgerPath: string,
+  entry: {
+    modelId: string;
+    modelLabel: string;
+    provider?: string;
+    creditDelta: number;
+  },
+): void {
+  const modelId = entry.modelId.trim();
+  const delta = entry.creditDelta;
+  if (!modelId || !Number.isFinite(delta) || delta <= 0) {
+    return;
+  }
   const ledger = readLedger(ledgerPath);
-  return buildSummary(ledger, currentChatAuggieId, 'Includes Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally.');
+  if (!ledger.byModel) {
+    ledger.byModel = {};
+  }
+  const existing = ledger.byModel[modelId];
+  ledger.byModel[modelId] = {
+    modelId,
+    modelLabel: entry.modelLabel || existing?.modelLabel || modelId,
+    provider: entry.provider || existing?.provider,
+    credits: (existing?.credits ?? 0) + delta,
+    turns: (existing?.turns ?? 0) + 1,
+    updatedAt: new Date().toISOString(),
+  };
+  writeLedger(ledgerPath, ledger);
 }
 
-function buildSummary(ledger: LedgerFile, currentChatAuggieId: string | null, note: string): CreditSummary {
+function buildModelBreakdown(
+  ledger: LedgerFile,
+  rates: ModelRateInfo[],
+  usdPerCredit: number | null,
+  overallCredits: number,
+): { byModel: ModelCreditBreakdown[]; totalEstimatedUsd: number | null } {
+  const lookup = new Map<string, ModelRateInfo>();
+  for (const rate of rates) {
+    lookup.set(rate.modelId, rate);
+  }
+
+  const rows = Object.values(ledger.byModel ?? {});
+  let totalEstimatedUsd: number | null = usdPerCredit && usdPerCredit > 0 ? 0 : null;
+  const byModel: ModelCreditBreakdown[] = rows
+    .map((row) => {
+      const rate = lookup.get(row.modelId);
+      const estimatedUsd =
+        usdPerCredit && usdPerCredit > 0 ? row.credits * usdPerCredit : null;
+      if (totalEstimatedUsd !== null && estimatedUsd !== null) {
+        totalEstimatedUsd += estimatedUsd;
+      }
+      const rateParts: string[] = [];
+      if (rate?.inputPricePerMillion != null) {
+        rateParts.push(`$${rate.inputPricePerMillion}/M in`);
+      }
+      if (rate?.outputPricePerMillion != null) {
+        rateParts.push(`$${rate.outputPricePerMillion}/M out`);
+      }
+      if (usdPerCredit && usdPerCredit > 0) {
+        rateParts.push(`$${usdPerCredit}/credit`);
+      }
+      return {
+        modelId: row.modelId,
+        modelLabel: rate?.modelLabel || row.modelLabel || row.modelId,
+        provider: rate?.provider || row.provider,
+        credits: row.credits,
+        turns: row.turns,
+        shareOfTotal: overallCredits > 0 ? row.credits / overallCredits : 0,
+        inputPricePerMillion: rate?.inputPricePerMillion,
+        outputPricePerMillion: rate?.outputPricePerMillion,
+        estimatedUsd,
+        rateNote: rateParts.length ? rateParts.join(' · ') : 'No catalog rate on file',
+      };
+    })
+    .sort((a, b) => b.credits - a.credits);
+
+  return { byModel, totalEstimatedUsd };
+}
+
+export function summarizeLedger(
+  ledgerPath: string,
+  currentChatAuggieId: string | null,
+  options?: { rates?: ModelRateInfo[]; usdPerCredit?: number | null },
+): CreditSummary {
+  const ledger = readLedger(ledgerPath);
+  return buildSummary(
+    ledger,
+    currentChatAuggieId,
+    'Includes Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally. Per-model totals accumulate from turns attributed in this extension.',
+    options?.rates ?? [],
+    options?.usdPerCredit ?? null,
+  );
+}
+
+function buildSummary(
+  ledger: LedgerFile,
+  currentChatAuggieId: string | null,
+  note: string,
+  rates: ModelRateInfo[] = [],
+  usdPerCredit: number | null = null,
+): CreditSummary {
   const entries = Object.values(ledger.sessions);
   const current = currentChatAuggieId ? ledger.sessions[currentChatAuggieId] : undefined;
   const unit = current?.unit || entries.find((entry) => entry.unit)?.unit || 'credits';
   const sameUnit = entries.filter((entry) => entry.unit === unit);
   const overall = sameUnit.reduce((sum, entry) => sum + entry.credits, 0);
+  const { byModel, totalEstimatedUsd } = buildModelBreakdown(ledger, rates, usdPerCredit, overall);
   return {
     sessionCredits: current ? current.credits : null,
     sessionUnit: current?.unit || unit,
@@ -195,6 +313,9 @@ function buildSummary(ledger: LedgerFile, currentChatAuggieId: string | null, no
     trackedSessions: sameUnit.length,
     updatedAt: new Date().toISOString(),
     note,
+    byModel,
+    totalEstimatedUsd,
+    usdPerCredit: usdPerCredit && usdPerCredit > 0 ? usdPerCredit : null,
   };
 }
 
@@ -212,10 +333,13 @@ export async function collectCreditSummary(options: {
    * to be newest (e.g. while background workers are finishing).
    */
   allowRebindCurrentChat?: boolean;
+  rates?: ModelRateInfo[];
+  usdPerCredit?: number | null;
 }): Promise<{ summary: CreditSummary; currentChatAuggieId: string | null }> {
   const ledger = readLedger(options.ledgerPath);
   let currentId = options.currentChatAuggieId;
-  let note = 'Includes Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally.';
+  let note =
+    'Includes Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally. Per-model totals accumulate from turns attributed in this extension.';
   let failed = false;
   const allowRebind = options.allowRebindCurrentChat !== false;
 
@@ -273,12 +397,7 @@ export async function collectCreditSummary(options: {
       isRecent(chosen.modified)
     ) {
       currentId = chosen.sessionId;
-    } else if (
-      options.assignLatestToChat &&
-      !preferred &&
-      !allowRebind &&
-      currentId
-    ) {
+    } else if (options.assignLatestToChat && !preferred && !allowRebind && currentId) {
       // Refresh the locked chat’s own stats without adopting a background worker session.
       remember(
         ledger,
@@ -300,7 +419,8 @@ export async function collectCreditSummary(options: {
   }
 
   if (!failed && !currentId) {
-    note = 'This chat has no credit total yet. Overall totals include Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally.';
+    note =
+      'This chat has no credit total yet. Overall totals include Auggie sessions saved on this computer. Cosmos website usage counts after that chat is synced locally.';
   }
 
   try {
@@ -310,7 +430,13 @@ export async function collectCreditSummary(options: {
   }
 
   return {
-    summary: buildSummary(ledger, currentId, note),
+    summary: buildSummary(
+      ledger,
+      currentId,
+      note,
+      options.rates ?? [],
+      options.usdPerCredit ?? null,
+    ),
     currentChatAuggieId: currentId,
   };
 }
