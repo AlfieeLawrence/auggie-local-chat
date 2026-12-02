@@ -1,0 +1,377 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import { runAuggie } from './cliRunner';
+import type {
+  CosmosAgent,
+  CosmosEnvironment,
+  CosmosExpert,
+  CosmosIntegration,
+  CosmosProject,
+} from './types';
+
+function parseJson(text: string): unknown {
+  const source = text.trim();
+  if (!source) {
+    return null;
+  }
+  try {
+    return JSON.parse(source);
+  } catch {
+    const start = source.indexOf('[');
+    const objectStart = source.indexOf('{');
+    const useArray = start >= 0 && (objectStart < 0 || start < objectStart);
+    const from = useArray ? start : objectStart;
+    const end = useArray ? source.lastIndexOf(']') : source.lastIndexOf('}');
+    if (from < 0 || end <= from) {
+      return null;
+    }
+    try {
+      return JSON.parse(source.slice(from, end + 1));
+    } catch {
+      return null;
+    }
+  }
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+}
+
+export function isPersonalVisibility(visibility: string): boolean {
+  return /user|personal|private/i.test(visibility);
+}
+
+export async function listCosmosExperts(auggiePath: string): Promise<CosmosExpert[]> {
+  const result = await runAuggie(['cloud', 'expert', 'list', '--compact'], {
+    auggiePath,
+    timeoutMs: 30000,
+  });
+  const parsed = parseJson(result.stdout);
+  if (!Array.isArray(parsed)) {
+    return [];
+  }
+  return parsed
+    .map((item) => {
+      const row = asRecord(item);
+      if (!row) {
+        return null;
+      }
+      const id = String(row.id ?? '').trim();
+      if (!id) {
+        return null;
+      }
+      return {
+        id,
+        name: String(row.name ?? id),
+        visibility: String(row.visibility ?? ''),
+        description: String(row.description ?? ''),
+      };
+    })
+    .filter((item): item is CosmosExpert => item !== null);
+}
+
+export async function listCosmosEnvironments(options: {
+  auggiePath: string;
+  personalOnly: boolean;
+}): Promise<CosmosEnvironment[]> {
+  const args = ['cloud', 'environment', 'list'];
+  if (options.personalOnly) {
+    args.push('--scope', 'personal');
+  }
+  const result = await runAuggie(args, {
+    auggiePath: options.auggiePath,
+    timeoutMs: 30000,
+  });
+  const environments: CosmosEnvironment[] = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^(\S+):\s+(.+?)\s+kind=(\S+)\b(.*)$/.exec(line.trim());
+    if (!match) {
+      continue;
+    }
+    const visibility = /visibility=(\S+)/.exec(match[4])?.[1] ?? '';
+    environments.push({
+      id: match[1],
+      name: match[2],
+      kind: match[3],
+      visibility,
+    });
+  }
+  return environments;
+}
+
+export async function listCosmosProjects(auggiePath: string): Promise<CosmosProject[]> {
+  const result = await runAuggie(['cloud', 'project', 'list', '--json'], {
+    auggiePath,
+    timeoutMs: 30000,
+  });
+  const parsed = parseJson(result.stdout);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : (asRecord(parsed)?.projects as unknown[] | undefined) ?? [];
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  return rows
+    .map((item) => {
+      const row = asRecord(item);
+      if (!row) {
+        return null;
+      }
+      const id = String(row.projectId ?? row.id ?? '').trim();
+      if (!id) {
+        return null;
+      }
+      return { id, name: String(row.name ?? id) };
+    })
+    .filter((item): item is CosmosProject => item !== null);
+}
+
+export async function listCosmosIntegrations(auggiePath: string): Promise<CosmosIntegration[]> {
+  const result = await runAuggie(['cloud', 'integration', 'list'], {
+    auggiePath,
+    timeoutMs: 30000,
+  });
+  const integrations: CosmosIntegration[] = [];
+  for (const line of result.stdout.split(/\r?\n/)) {
+    const match = /^(\S+):\s+(.+)$/.exec(line.trim());
+    if (!match) {
+      continue;
+    }
+    integrations.push({ id: match[1], status: match[2] });
+  }
+  return integrations;
+}
+
+export async function connectCosmosIntegration(options: {
+  auggiePath: string;
+  integrationId: string;
+}): Promise<{ url: string; detail: string }> {
+  const result = await runAuggie(['cloud', 'integration', 'connect', options.integrationId], {
+    auggiePath: options.auggiePath,
+    timeoutMs: 25000,
+  });
+  const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 500);
+  const url = detail.match(/https?:\/\/[^\s)]+/)?.[0] ?? '';
+  return { url, detail: detail || `Started connect for ${options.integrationId}.` };
+}
+
+export async function uploadCosmosFile(options: {
+  auggiePath: string;
+  localPath: string;
+  remotePath: string;
+}): Promise<void> {
+  const result = await runAuggie(
+    [
+      'cloud',
+      'vfs',
+      'put',
+      options.localPath,
+      options.remotePath,
+      '--filesystem-id',
+      'user',
+      '--overwrite',
+    ],
+    { auggiePath: options.auggiePath, timeoutMs: 60000 },
+  );
+  if (result.code !== 0) {
+    const detail = `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim();
+    throw new Error(detail || `Could not upload ${options.localPath}.`);
+  }
+}
+
+export async function attachAgentToProject(options: {
+  auggiePath: string;
+  projectId: string;
+  agentId: string;
+}): Promise<boolean> {
+  const result = await runAuggie(
+    ['cloud', 'project', 'add-agent', options.projectId, options.agentId],
+    { auggiePath: options.auggiePath, timeoutMs: 30000 },
+  );
+  return result.code === 0;
+}
+
+export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[]> {
+  const result = await runAuggie(['cloud', 'session', 'list', '--json', '--limit', '20'], {
+    auggiePath,
+    timeoutMs: 30000,
+  });
+  const parsed = parseJson(result.stdout);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : (asRecord(parsed)?.agents as unknown[] | undefined) ?? [];
+  if (!Array.isArray(rows)) {
+    return [];
+  }
+  return rows
+    .map((item) => {
+      const row = asRecord(item);
+      if (!row) {
+        return null;
+      }
+      const id = String(row.agentId ?? row.id ?? '').trim();
+      if (!id) {
+        return null;
+      }
+      return {
+        id,
+        name: String(row.agentName ?? row.name ?? id),
+        updatedAt: String(row.updatedAt ?? ''),
+      };
+    })
+    .filter((item): item is CosmosAgent => item !== null);
+}
+
+export async function createCosmosSession(options: {
+  auggiePath: string;
+  cwd?: string;
+  expertId: string;
+  name: string;
+  message: string;
+  environmentKind?: string;
+  environmentId?: string;
+}): Promise<{ agentId: string; detail: string }> {
+  const args = [
+    'cloud',
+    'session',
+    'create',
+    '--expert',
+    options.expertId,
+    '--name',
+    options.name,
+    '--message',
+    options.message,
+  ];
+  const kind = options.environmentKind ?? '';
+  const environmentType = kind === 'daemon' ? 'daemon' : kind === 'daemon_pool' ? 'pool' : '';
+  if (environmentType && options.environmentId) {
+    args.push('--environment-type', environmentType, '--environment-id', options.environmentId);
+  }
+  const result = await runAuggie(args, {
+    auggiePath: options.auggiePath,
+    cwd: options.cwd,
+    timeoutMs: 60000,
+  });
+  const blob = `${result.stdout}\n${result.stderr}`;
+  const agentId = (blob.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i) ?? [])[0] ?? '';
+  if (result.code === 0 && agentId) {
+    return { agentId, detail: `Pushed to Cosmos agent ${agentId}.` };
+  }
+  const detail = blob.replace(/\s+/g, ' ').trim().slice(0, 500);
+  return {
+    agentId: '',
+    detail: detail || 'Cosmos did not return a new agent id. The local chat is still streaming with --cloud.',
+  };
+}
+
+function newestFile(dir: string, depth = 0): string | null {
+  if (depth > 4 || !fs.existsSync(dir)) {
+    return null;
+  }
+  let best: { filePath: string; mtime: number } | null = null;
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      const nested = newestFile(full, depth + 1);
+      if (!nested) {
+        continue;
+      }
+      const mtime = fs.statSync(nested).mtimeMs;
+      if (!best || mtime > best.mtime) {
+        best = { filePath: nested, mtime };
+      }
+      continue;
+    }
+    if (!/\.(jsonl|md|txt)$/i.test(entry.name)) {
+      continue;
+    }
+    const mtime = fs.statSync(full).mtimeMs;
+    if (!best || mtime > best.mtime) {
+      best = { filePath: full, mtime };
+    }
+  }
+  return best?.filePath ?? null;
+}
+
+function flattenContent(value: unknown): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => flattenContent(item)).filter(Boolean).join('\n');
+  }
+  const row = asRecord(value);
+  if (!row) {
+    return '';
+  }
+  if (typeof row.text === 'string') {
+    return row.text;
+  }
+  if (row.content != null) {
+    return flattenContent(row.content);
+  }
+  return '';
+}
+
+function extractConversation(filePath: string): string {
+  const raw = fs.readFileSync(filePath, 'utf8');
+  const slice = raw.length > 200_000 ? raw.slice(-200_000) : raw;
+  const parts: string[] = [];
+  for (const line of slice.split(/\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) {
+      continue;
+    }
+    try {
+      const row = JSON.parse(trimmed) as Record<string, unknown>;
+      const message = asRecord(row.message) ?? row;
+      const role = String(message.role ?? row.role ?? '').trim();
+      const text = flattenContent(message.content ?? row.content ?? row.text);
+      if (!text) {
+        continue;
+      }
+      if (role && role !== 'user' && role !== 'assistant') {
+        continue;
+      }
+      parts.push(`${role || 'note'}: ${text.slice(0, 2000)}`);
+    } catch {
+      // Session files mix event types. Skip lines that are not conversation JSON.
+    }
+  }
+  const body = parts.slice(-30).join('\n\n');
+  if (body) {
+    return body.slice(-12000);
+  }
+  return `Cosmos session file: ${filePath}`;
+}
+
+export async function syncCosmosSession(options: {
+  auggiePath: string;
+  cwd?: string;
+  agentId: string;
+}): Promise<{ text: string; detail: string }> {
+  const result = await runAuggie(
+    ['cloud', 'session', 'sync', '--agent-id', options.agentId, '--force'],
+    {
+      auggiePath: options.auggiePath,
+      cwd: options.cwd,
+      timeoutMs: 90000,
+    },
+  );
+  const output = `${result.stdout}\n${result.stderr}`.replace(/\u001b\[[0-9;]*m/g, '');
+  const saved = /Sessions saved to:\s*(.+)/.exec(output)?.[1]?.trim();
+  if (result.code !== 0 && !saved) {
+    return {
+      text: '',
+      detail: output.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Could not sync that Cosmos chat.',
+    };
+  }
+  const filePath = saved ? newestFile(saved) : null;
+  const text = filePath ? extractConversation(filePath) : '';
+  return {
+    text,
+    detail: text
+      ? `Brought Cosmos chat ${options.agentId} into this local chat.`
+      : `Synced Cosmos chat ${options.agentId}, but no conversation text was found${saved ? ` in ${saved}` : ''}.`,
+  };
+}

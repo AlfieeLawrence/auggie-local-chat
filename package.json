@@ -1,0 +1,322 @@
+{
+  "name": "auggie-local-chat",
+  "displayName": "Auggie Local Chat",
+  "description": "Copilot-style chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
+  "version": "0.1.0",
+  "publisher": "augment-local",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "AI",
+    "Chat",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "auggie-control-container",
+          "title": "Auggie",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "secondarySidebar": [
+        {
+          "id": "auggie-chat-container",
+          "title": "Auggie Chat",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "auggie-control-container": [
+        {
+          "type": "webview",
+          "id": "auggieChat.controlView",
+          "name": "Settings",
+          "icon": "media/icon.svg"
+        }
+      ],
+      "auggie-chat-container": [
+        {
+          "type": "webview",
+          "id": "auggieChat.sidebarView",
+          "name": "Auggie",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "auggieChat.open",
+        "title": "Auggie Chat: Open",
+        "icon": "$(comment-discussion)"
+      },
+      {
+        "command": "auggieChat.openControlCenter",
+        "title": "Auggie: Open Control Center",
+        "icon": "$(settings-gear)"
+      },
+      {
+        "command": "auggieChat.pushToCosmos",
+        "title": "Auggie: Push Chat to Cosmos",
+        "icon": "$(cloud-upload)"
+      },
+      {
+        "command": "auggieChat.bringToLocal",
+        "title": "Auggie: Bring Cosmos Chat to Local",
+        "icon": "$(cloud-download)"
+      },
+      {
+        "command": "auggieChat.showStatus",
+        "title": "Auggie: Show Usage",
+        "icon": "$(sparkle)"
+      },
+      {
+        "command": "auggieChat.newChat",
+        "title": "Auggie Chat: New Chat",
+        "icon": "$(add)"
+      },
+      {
+        "command": "auggieChat.addExternalFolder",
+        "title": "Auggie Chat: Add External Folder",
+        "icon": "$(folder-opened)"
+      },
+      {
+        "command": "auggieChat.restartClient",
+        "title": "Auggie Chat: Restart Client",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "auggieChat.openCosmos",
+        "title": "Auggie Chat: Open Cosmos",
+        "icon": "$(globe)"
+      },
+      {
+        "command": "auggieChat.openCosmosConnectors",
+        "title": "Auggie Chat: Open Cosmos Connectors (MCP)",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "auggieChat.refreshMcp",
+        "title": "Auggie Chat: Refresh MCP Status",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "auggieChat.signIn",
+        "title": "Auggie Chat: Sign In",
+        "icon": "$(sign-in)"
+      },
+      {
+        "command": "auggieChat.signOut",
+        "title": "Auggie Chat: Sign Out",
+        "icon": "$(sign-out)"
+      },
+      {
+        "command": "auggieChat.chooseDefaultModel",
+        "title": "Auggie Chat: Choose Default Model",
+        "icon": "$(symbol-misc)"
+      },
+      {
+        "command": "auggieChat.installCli",
+        "title": "Auggie Chat: Install / Repair CLI",
+        "icon": "$(desktop-download)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "auggieChat.newChat",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@1"
+        },
+        {
+          "command": "auggieChat.addExternalFolder",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@2"
+        },
+        {
+          "command": "auggieChat.openCosmos",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@3"
+        },
+        {
+          "command": "auggieChat.restartClient",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@4"
+        },
+        {
+          "command": "auggieChat.signOut",
+          "when": "view == auggieChat.sidebarView",
+          "group": "navigation@5"
+        },
+        {
+          "command": "auggieChat.openControlCenter",
+          "when": "view == auggieChat.controlView",
+          "group": "navigation@1"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "auggieChat.signIn"
+        },
+        {
+          "command": "auggieChat.signOut"
+        },
+        {
+          "command": "auggieChat.chooseDefaultModel"
+        },
+        {
+          "command": "auggieChat.installCli"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Auggie Local Chat",
+      "properties": {
+        "auggieChat.defaultModel": {
+          "type": "string",
+          "default": "prism",
+          "description": "Default model ID for new chats. Refreshed from your Augment account on each launch; use “Auggie Chat: Choose Default Model” to pick from allowed models."
+        },
+        "auggieChat.defaultModelConfigured": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether you have chosen a default model after signing in. Reset on sign-out."
+        },
+        "auggieChat.thinkingEffort": {
+          "type": "string",
+          "default": "medium",
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "description": "Reasoning / thinking effort passed to auggie via --thinking."
+        },
+        "auggieChat.appMode": {
+          "type": "string",
+          "default": "interactive",
+          "enum": [
+            "interactive",
+            "ask",
+            "plan",
+            "debug",
+            "autopilot"
+          ],
+          "description": "Chat behavior: Interactive is Cursor/Copilot-style conversational agent; Ask/Plan are read-only; Debug investigates first; Autopilot runs more autonomously."
+        },
+        "auggieChat.sharedBrowser": {
+          "type": "boolean",
+          "default": false,
+          "description": "Attach a headed Playwright shared browser via MCP so the agent can see pages and drive menus/clicks. Requires network for first-time npx install of @playwright/mcp."
+        },
+        "auggieChat.permissionProfile": {
+          "type": "string",
+          "default": "assisted",
+          "enum": [
+            "manual",
+            "assisted",
+            "allow_all"
+          ],
+          "description": "Tool approvals: Manual asks broadly; Assisted asks for edits, terminal and MCP actions; Allow All permits tools except stricter organization/project policies."
+        },
+        "auggieChat.sandboxTerminal": {
+          "type": "boolean",
+          "default": true,
+          "description": "Workspace terminal guard: require approval for every terminal command and instruct Auggie to remain in the open workspace. This is not OS/container isolation."
+        },
+        "auggieChat.includeActiveFileByDefault": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically attach the active editor file path as context."
+        },
+        "auggieChat.cloudMode": {
+          "type": "boolean",
+          "default": false,
+          "description": "Cosmos surface. When on, the chat streams to Cosmos. Local surface passes --no-cloud."
+        },
+        "auggieChat.cosmosEnvironmentId": {
+          "type": "string",
+          "default": "",
+          "description": "Cloud environment id to prefer when pushing a chat to Cosmos."
+        },
+        "auggieChat.cosmosProjectId": {
+          "type": "string",
+          "default": "",
+          "description": "Cosmos project used as the file location for this chat, matching the location chip on the Cosmos site."
+        },
+        "auggieChat.cosmosExpertId": {
+          "type": "string",
+          "default": "",
+          "description": "Cosmos expert used when a chat is pushed to a cloud agent."
+        },
+        "auggieChat.cosmosAgentId": {
+          "type": "string",
+          "default": "",
+          "description": "Cloud agent id currently bound to this chat."
+        },
+        "auggieChat.cosmosFolder": {
+          "type": "string",
+          "default": "",
+          "description": "Folder the Cosmos surface uses as its workspace. Empty uses the folder open in VS Code."
+        },
+        "auggieChat.cosmosPrivate": {
+          "type": "boolean",
+          "default": true,
+          "description": "Prefer personal Cosmos experts and environments. Turn off to include shared team environments."
+        },
+        "auggieChat.enableToolSearch": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --enable-tool-search so MCP tools are discovered on demand (saves context)."
+        },
+        "auggieChat.importIdeMcp": {
+          "type": "boolean",
+          "default": true,
+          "description": "Merge MCP servers from Augment settings, Cursor/VS Code mcp.json, and IDE settings (postgres, neo4j/bolt, memgraph, localhost tools, etc.) into the auggie session via --mcp-config."
+        },
+        "auggieChat.cosmosBaseUrl": {
+          "type": "string",
+          "default": "https://cosmos.augmentcode.com",
+          "description": "Base URL for the Cosmos web app (team tenants may use a custom host)."
+        },
+        "auggieChat.auggiePath": {
+          "type": "string",
+          "default": "auggie",
+          "description": "Path to the auggie executable (must be trusted / developer-controlled)."
+        },
+        "auggieChat.apiUrl": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Augment API URL override (tenant). Leave empty to use auggie login session."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "check": "node -e \"console.log('Use npm run build (esbuild) for compile verification.')\"",
+    "vscode:prepublish": "node esbuild.js --production",
+    "package": "npx --yes @vscode/vsce package --no-dependencies"
+  },
+  "dependencies": {
+    "@augmentcode/auggie-sdk": "^0.2.0",
+    "ai": "^5.0.0",
+    "dompurify": "^3.2.0",
+    "highlight.js": "^11.11.0",
+    "marked": "^15.0.0",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@types/dompurify": "^3.2.0",
+    "@types/marked": "^6.0.0",
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.90.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,377 @@
+import * as fs from 'fs';
+import * as path from 'path';
+import type {
+  AppMode,
+  ChatSessionInfo,
+  ContextAttachment,
+  ContextUsage,
+  SavedSession,
+} from './types';
+
+type JournalMessage = {
+  timestamp: string;
+  role: 'user' | 'assistant';
+  text: string;
+};
+
+type JournalTool = {
+  timestamp: string;
+  title: string;
+  status: string;
+  filePath?: string;
+  summary?: string;
+};
+
+function sessionId(): string {
+  const date = new Date().toISOString().replace(/[:.]/g, '-');
+  return `${date}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function readMeta(directory: string): SavedSession | null {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(directory, 'meta.json'), 'utf8')) as SavedSession;
+    if (!parsed?.id || !parsed.title) {
+      return null;
+    }
+    return {
+      id: parsed.id,
+      title: parsed.title,
+      startedAt: parsed.startedAt ?? '',
+      updatedAt: parsed.updatedAt ?? '',
+      workspace: parsed.workspace ?? '',
+      storagePath: directory,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function csvCell(value: unknown): string {
+  const text = value == null ? '' : String(value);
+  return `"${text.replace(/"/g, '""').replace(/\r?\n/g, ' ')}"`;
+}
+
+/**
+ * Durable per-chat audit trail and continuity checkpoint.
+ *
+ * Files:
+ * - transcript.md: readable conversation and tool activity
+ * - events.csv: spreadsheet-friendly event timeline
+ * - key-log.jsonl: machine-readable events
+ * - continuity.md: compact recovery context refreshed near the context limit
+ */
+export class SessionJournal {
+  readonly id: string;
+  readonly startedAt: string;
+  readonly directory: string;
+
+  private messages: JournalMessage[] = [];
+  private tools: JournalTool[] = [];
+  private pinned = new Map<string, ContextAttachment>();
+  private usage: ContextUsage = {
+    used: 0,
+    size: 0,
+    percent: 0,
+    checkpointed: false,
+  };
+  private writeQueue: Promise<void> = Promise.resolve();
+
+  constructor(
+    storageRoot: string,
+    private readonly workspaceRoot: string | null,
+    existingId?: string,
+  ) {
+    this.directory = path.join(storageRoot, 'sessions', existingId ?? sessionId());
+    if (existingId && fs.existsSync(this.directory)) {
+      this.id = existingId;
+      const meta = readMeta(this.directory);
+      this.startedAt = meta?.startedAt ?? new Date().toISOString();
+      this.loadTranscript();
+      return;
+    }
+    this.id = existingId ?? path.basename(this.directory);
+    this.startedAt = new Date().toISOString();
+    fs.mkdirSync(this.directory, { recursive: true });
+    fs.writeFileSync(
+      path.join(this.directory, 'events.csv'),
+      'timestamp,type,title,detail,path\n',
+      'utf8',
+    );
+    this.queueEvent('session_start', 'Session started', workspaceRoot ?? 'No workspace');
+    this.persistMeta();
+  }
+
+  static list(storageRoot: string): SavedSession[] {
+    const root = path.join(storageRoot, 'sessions');
+    if (!fs.existsSync(root)) {
+      return [];
+    }
+    const sessions: SavedSession[] = [];
+    for (const name of fs.readdirSync(root)) {
+      const directory = path.join(root, name);
+      if (!fs.statSync(directory).isDirectory()) {
+        continue;
+      }
+      const meta = readMeta(directory);
+      if (meta) {
+        sessions.push(meta);
+        continue;
+      }
+      const transcriptPath = path.join(directory, 'transcript.md');
+      if (!fs.existsSync(transcriptPath)) {
+        continue;
+      }
+      const text = fs.readFileSync(transcriptPath, 'utf8');
+      const titleMatch = /## User · [^\n]+\n\n(?:_Mode:[^\n]*_\n\n)?([^\n]+)/.exec(text);
+      const stat = fs.statSync(transcriptPath);
+      sessions.push({
+        id: name,
+        title: (titleMatch?.[1] ?? 'Saved chat').replace(/\s+/g, ' ').trim().slice(0, 80),
+        startedAt: stat.birthtime.toISOString(),
+        updatedAt: stat.mtime.toISOString(),
+        workspace: '',
+        storagePath: directory,
+      });
+    }
+    return sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  }
+
+  info(): ChatSessionInfo {
+    return {
+      id: this.id,
+      startedAt: this.startedAt,
+      storagePath: this.directory,
+    };
+  }
+
+  contextUsage(): ContextUsage {
+    return { ...this.usage };
+  }
+
+  setPinned(attachments: ContextAttachment[]): void {
+    this.pinned.clear();
+    for (const attachment of attachments) {
+      if (attachment.pinned) {
+        this.pinned.set(attachment.path, attachment);
+      }
+    }
+  }
+
+  logUser(text: string, attachments: ContextAttachment[], mode: AppMode): void {
+    const timestamp = new Date().toISOString();
+    this.messages.push({ timestamp, role: 'user', text });
+    this.setPinned(attachments);
+    this.queueEvent('user_message', `User (${mode})`, text);
+    this.persistMeta();
+    this.queueWrite(async () => {
+      await fs.promises.appendFile(
+        path.join(this.directory, 'transcript.md'),
+        `\n## User · ${timestamp}\n\n_Mode: ${mode}_\n\n${text}\n${this.attachmentMarkdown(attachments)}\n`,
+        'utf8',
+      );
+    });
+  }
+
+  logAssistant(text: string): void {
+    if (!text.trim()) {
+      return;
+    }
+    const timestamp = new Date().toISOString();
+    this.messages.push({ timestamp, role: 'assistant', text });
+    this.queueEvent('assistant_message', 'Assistant', text);
+    this.persistMeta();
+    this.queueWrite(async () => {
+      await fs.promises.appendFile(
+        path.join(this.directory, 'transcript.md'),
+        `\n## Auggie · ${timestamp}\n\n${text}\n`,
+        'utf8',
+      );
+    });
+  }
+
+  logTool(tool: Omit<JournalTool, 'timestamp'>): void {
+    const item: JournalTool = { timestamp: new Date().toISOString(), ...tool };
+    this.tools.push(item);
+    this.queueEvent(
+      'tool',
+      `${item.title} [${item.status}]`,
+      item.summary ?? '',
+      item.filePath,
+    );
+    this.queueWrite(async () => {
+      await fs.promises.appendFile(
+        path.join(this.directory, 'transcript.md'),
+        `\n> **Tool · ${item.status}:** ${item.title}${item.filePath ? ` — \`${item.filePath}\`` : ''}\n`,
+        'utf8',
+      );
+    });
+  }
+
+  updateUsage(used: number, size: number): ContextUsage {
+    const percent = size > 0 ? Math.min(100, Math.round((used / size) * 1000) / 10) : 0;
+    this.usage = {
+      used,
+      size,
+      percent,
+      checkpointed: this.usage.checkpointed || percent >= 80,
+    };
+    this.queueEvent('context_usage', `${percent}% context used`, `${used}/${size}`);
+    if (percent >= 80) {
+      this.queueWrite(() => this.writeContinuity());
+    }
+    return this.contextUsage();
+  }
+
+  hasCheckpoint(): boolean {
+    return this.usage.checkpointed;
+  }
+
+  checkpointPath(): string {
+    return path.join(this.directory, 'continuity.md');
+  }
+
+  async readTranscript(): Promise<string> {
+    await this.writeQueue;
+    try {
+      return fs.readFileSync(path.join(this.directory, 'transcript.md'), 'utf8');
+    } catch {
+      return '';
+    }
+  }
+
+  continuityNote(): string {
+    if (!this.hasCheckpoint()) {
+      return '';
+    }
+    return [
+      '[Session Continuity]',
+      `The context window is ${this.usage.percent}% full.`,
+      `A durable continuity checkpoint is at: ${this.checkpointPath()}`,
+      'Read that file before continuing if any earlier decisions, files, or requirements are unclear.',
+    ].join('\n');
+  }
+
+  replay(): Array<{ role: 'user' | 'assistant'; text: string }> {
+    return this.messages
+      .filter((message) => message.text.trim())
+      .map((message) => ({ role: message.role, text: message.text }));
+  }
+
+  private persistMeta(): void {
+    const firstUser = this.messages.find((message) => message.role === 'user' && message.text.trim());
+    const title = firstUser
+      ? firstUser.text.replace(/\s+/g, ' ').trim().slice(0, 80)
+      : 'New chat';
+    const meta: SavedSession = {
+      id: this.id,
+      title,
+      startedAt: this.startedAt,
+      updatedAt: new Date().toISOString(),
+      workspace: this.workspaceRoot ?? '',
+      storagePath: this.directory,
+    };
+    try {
+      fs.writeFileSync(path.join(this.directory, 'meta.json'), JSON.stringify(meta, null, 2), 'utf8');
+    } catch {
+      // The transcript write is the durable copy. A meta failure still leaves the session on disk.
+    }
+  }
+
+  private loadTranscript(): void {
+    let text = '';
+    try {
+      text = fs.readFileSync(path.join(this.directory, 'transcript.md'), 'utf8');
+    } catch {
+      return;
+    }
+    const chunks = text.split(/\n(?=## (?:User|Auggie) · )/);
+    for (const chunk of chunks) {
+      const match = /^## (User|Auggie) · ([^\n]+)\n\n([\s\S]*)$/.exec(chunk.trim());
+      if (!match) {
+        continue;
+      }
+      let body = match[3].trim();
+      if (match[1] === 'User') {
+        body = body.replace(/^_Mode:[^\n]*_\n\n/, '');
+      }
+      if (!body.trim()) {
+        continue;
+      }
+      this.messages.push({
+        timestamp: match[2],
+        role: match[1] === 'User' ? 'user' : 'assistant',
+        text: body.trim(),
+      });
+    }
+  }
+
+  private attachmentMarkdown(attachments: ContextAttachment[]): string {
+    if (!attachments.length) {
+      return '';
+    }
+    return `\n### Context\n${attachments
+      .map((a) => `- ${a.pinned ? '📌 ' : ''}${a.type}: \`${a.path}\``)
+      .join('\n')}\n`;
+  }
+
+  private async writeContinuity(): Promise<void> {
+    const recentMessages = this.messages.slice(-20);
+    const recentTools = this.tools.slice(-30);
+    const content = [
+      '# Auggie Session Continuity',
+      '',
+      `- Session: \`${this.id}\``,
+      `- Started: ${this.startedAt}`,
+      `- Workspace: \`${this.workspaceRoot ?? 'none'}\``,
+      `- Context: ${this.usage.used.toLocaleString()} / ${this.usage.size.toLocaleString()} tokens (${this.usage.percent}%)`,
+      `- Updated: ${new Date().toISOString()}`,
+      '',
+      '## Pinned context',
+      ...(this.pinned.size
+        ? Array.from(this.pinned.values()).map((a) => `- \`${a.path}\` (${a.type})`)
+        : ['- None']),
+      '',
+      '## Recent decisions and conversation',
+      ...recentMessages.map(
+        (message) =>
+          `### ${message.role === 'user' ? 'User' : 'Auggie'} · ${message.timestamp}\n\n${message.text.slice(0, 8000)}`,
+      ),
+      '',
+      '## Recent tool activity',
+      ...(recentTools.length
+        ? recentTools.map(
+            (tool) =>
+              `- ${tool.timestamp} — **${tool.status}** ${tool.title}${tool.filePath ? ` — \`${tool.filePath}\`` : ''}${tool.summary ? ` — ${tool.summary.slice(0, 500)}` : ''}`,
+          )
+        : ['- None']),
+      '',
+      '## Recovery instruction',
+      'Re-read the pinned files and verify current repository state before relying on old assumptions.',
+      '',
+    ].join('\n');
+    await fs.promises.writeFile(this.checkpointPath(), content, 'utf8');
+  }
+
+  private queueEvent(type: string, title: string, detail = '', filePath = ''): void {
+    const timestamp = new Date().toISOString();
+    const json = { timestamp, type, title, detail, path: filePath };
+    this.queueWrite(async () => {
+      await Promise.all([
+        fs.promises.appendFile(
+          path.join(this.directory, 'events.csv'),
+          [timestamp, type, title, detail, filePath].map(csvCell).join(',') + '\n',
+          'utf8',
+        ),
+        fs.promises.appendFile(
+          path.join(this.directory, 'key-log.jsonl'),
+          `${JSON.stringify(json)}\n`,
+          'utf8',
+        ),
+      ]);
+    });
+  }
+
+  private queueWrite(operation: () => Promise<void>): void {
+    this.writeQueue = this.writeQueue.then(operation).catch(() => undefined);
+  }
+}

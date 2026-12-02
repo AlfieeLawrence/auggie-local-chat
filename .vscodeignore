@@ -1,0 +1,17 @@
+.vscode/**
+.vscode-test/**
+src/**
+.gitignore
+.eslintrc*
+**/tsconfig*.json
+**/*.ts
+!dist/**
+dist/**/*.map
+**/*.map
+media/**/*.ts
+esbuild.js
+agent-tools/**
+attachments/**
+*.md
+!README.md
+**/*.vsix

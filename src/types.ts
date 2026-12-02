@@ -1,0 +1,268 @@
+export type ModelId = string;
+export type ThinkingEffort = 'low' | 'medium' | 'high';
+export type SetupPhase = 'checking' | 'ok' | 'cli_missing' | 'not_signed_in';
+
+/** High-level agent behavior for the bottom mode selector. */
+export type AppMode = 'interactive' | 'ask' | 'plan' | 'debug' | 'autopilot';
+
+/**
+ * Permission profile (Cursor-style):
+ * - manual: ask before tools unless explicitly allowed
+ * - assisted: ask for risky ops (shell/write/network), auto for reads
+ * - allow_all: run tools without asking
+ */
+export type PermissionProfile = 'manual' | 'assisted' | 'allow_all';
+
+export interface ContextAttachment {
+  type: 'file' | 'folder' | 'selection' | 'pinned';
+  label: string;
+  path: string;
+  content?: string;
+  pinned?: boolean;
+  /** Cosmos workspace path after this file was uploaded for a cloud session. */
+  remotePath?: string;
+}
+
+export interface McpServerStatus {
+  name: string;
+  source: 'user' | 'project' | 'local' | 'unknown';
+  transport: 'stdio' | 'http' | 'sse' | 'unknown';
+  detail: string;
+}
+
+export interface ActiveFileInfo {
+  path: string;
+  label: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  isDefault?: boolean;
+}
+
+export interface AuthStateView {
+  phase: SetupPhase;
+  cliInstalled: boolean;
+  cliVersion?: string;
+  signedIn: boolean;
+  accountLabel?: string;
+  message: string;
+}
+
+export interface ContextUsage {
+  used: number;
+  size: number;
+  percent: number;
+  checkpointed: boolean;
+}
+
+export interface ChatSessionInfo {
+  id: string;
+  startedAt: string;
+  storagePath: string;
+}
+
+export interface SavedSession {
+  id: string;
+  title: string;
+  startedAt: string;
+  updatedAt: string;
+  workspace: string;
+  storagePath: string;
+}
+
+export interface CreditSummary {
+  sessionCredits: number | null;
+  sessionUnit: string;
+  sessionTitle: string;
+  overallCredits: number;
+  overallUnit: string;
+  trackedSessions: number;
+  updatedAt: string;
+  note: string;
+}
+
+export interface CosmosEnvironment {
+  id: string;
+  name: string;
+  kind: string;
+  visibility: string;
+}
+
+export interface CosmosExpert {
+  id: string;
+  name: string;
+  visibility: string;
+  description: string;
+}
+
+export interface CosmosAgent {
+  id: string;
+  name: string;
+  updatedAt: string;
+}
+
+export interface CosmosProject {
+  id: string;
+  name: string;
+}
+
+export interface CosmosIntegration {
+  id: string;
+  status: string;
+}
+
+export interface CosmosSnapshot {
+  environmentId: string;
+  environmentLabel: string;
+  folder: string;
+  projectId: string;
+  privateSession: boolean;
+  expertId: string;
+  agentId: string;
+  pending: boolean;
+  environments: CosmosEnvironment[];
+  experts: CosmosExpert[];
+  agents: CosmosAgent[];
+  projects: CosmosProject[];
+  integrations: CosmosIntegration[];
+  status: string;
+}
+
+export interface PermissionOptionView {
+  optionId: string;
+  name: string;
+  kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' | string;
+}
+
+/** Messages sent FROM Webview TO Extension Host */
+export type WebviewToExtensionMessage =
+  | { type: 'ready' }
+  | { type: 'sendPrompt'; prompt: string; attachments: ContextAttachment[] }
+  | { type: 'cancelPrompt' }
+  | { type: 'newChat' }
+  | { type: 'setModel'; model: ModelId }
+  | { type: 'setThinkingEffort'; effort: ThinkingEffort }
+  | { type: 'setAppMode'; mode: AppMode }
+  | { type: 'setPermissionProfile'; profile: PermissionProfile }
+  | { type: 'setSandboxTerminal'; enabled: boolean }
+  | { type: 'setSharedBrowser'; enabled: boolean }
+  | { type: 'setCloudMode'; enabled: boolean }
+  | { type: 'setEnableToolSearch'; enabled: boolean }
+  | { type: 'pickFile' }
+  | { type: 'pickOpenFile' }
+  | { type: 'pinActiveFile' }
+  | { type: 'attachDroppedUris'; uris: string[] }
+  | { type: 'pickExternalFolder' }
+  | { type: 'selectWorkspace' }
+  | { type: 'removeExternalFolder'; path: string }
+  | { type: 'openFile'; path: string; line?: number }
+  | { type: 'insertCode'; code: string }
+  | {
+      type: 'permissionResponse';
+      requestId: string;
+      optionId?: string;
+      approved: boolean;
+    }
+  | { type: 'refreshMcp' }
+  | { type: 'openCosmos'; path?: string }
+  | { type: 'openCosmosConnectors' }
+  | { type: 'restartClient' }
+  | { type: 'installCli' }
+  | { type: 'signIn' }
+  | { type: 'signOut' }
+  | { type: 'checkAuth' }
+  | { type: 'refreshModels' }
+  | { type: 'refreshUsage' }
+  | { type: 'chooseDefaultModel' }
+  | { type: 'openSettings' }
+  | { type: 'openControlPanel' }
+  | { type: 'setSurface'; surface: 'local' | 'cosmos' }
+  | { type: 'setCosmosEnvironment'; environmentId: string }
+  | { type: 'setCosmosProject'; projectId: string }
+  | { type: 'setCosmosExpert'; expertId: string }
+  | { type: 'setCosmosAgent'; agentId: string }
+  | { type: 'setCosmosPrivate'; enabled: boolean }
+  | { type: 'pickCosmosFolder' }
+  | { type: 'clearCosmosFolder' }
+  | { type: 'refreshCosmos' }
+  | { type: 'connectIntegration'; integrationId: string }
+  | { type: 'setupWebAgent' }
+  | { type: 'pushChatToCosmos'; sessionId?: string }
+  | { type: 'openCosmosSession'; agentId: string }
+  | { type: 'openSession'; sessionId: string }
+  | { type: 'bringChatToLocal'; agentId?: string };
+
+/** Messages sent FROM Extension Host TO Webview */
+export type ExtensionToWebviewMessage =
+  | {
+      type: 'initState';
+      workspaceRoot: string | null;
+      extraWorkspaces: string[];
+      activeFile: ActiveFileInfo | null;
+      model: ModelId;
+      models: ModelOption[];
+      thinkingEffort: ThinkingEffort;
+      appMode: AppMode;
+      permissionProfile: PermissionProfile;
+      sandboxTerminal: boolean;
+      sharedBrowser: boolean;
+      cloudMode: boolean;
+      surface: 'local' | 'cosmos';
+      enableToolSearch: boolean;
+      mcpServers: McpServerStatus[];
+      cosmosBaseUrl: string;
+      clientReady: boolean;
+      statusMessage?: string;
+      auth: AuthStateView;
+      contextUsage: ContextUsage;
+      session: ChatSessionInfo;
+      usage: CreditSummary;
+      cosmos: CosmosSnapshot;
+      sessions: SavedSession[];
+    }
+  | { type: 'activeFileChanged'; activeFile: ActiveFileInfo | null }
+  | { type: 'workspacesUpdated'; workspaceRoot: string | null; extraWorkspaces: string[] }
+  | { type: 'attachmentAdded'; attachment: ContextAttachment }
+  | { type: 'mcpUpdated'; mcpServers: McpServerStatus[] }
+  | { type: 'modelsUpdated'; models: ModelOption[]; model: ModelId }
+  | { type: 'authUpdated'; auth: AuthStateView }
+  | { type: 'contextUsage'; usage: ContextUsage }
+  | { type: 'usageUpdated'; usage: CreditSummary }
+  | { type: 'cosmosUpdated'; cosmos: CosmosSnapshot }
+  | { type: 'sessionUpdated'; session: ChatSessionInfo }
+  | { type: 'sessionsUpdated'; sessions: SavedSession[] }
+  | { type: 'sessionHistory'; messages: Array<{ role: 'user' | 'assistant'; text: string }> }
+  | { type: 'notice'; message: string }
+  | { type: 'showStatusCard' }
+  | { type: 'userEcho'; text: string }
+  | { type: 'clientStatus'; ready: boolean; message?: string }
+  | { type: 'turnStart'; turnId: string }
+  | { type: 'thoughtChunk'; turnId: string; text: string }
+  | { type: 'textChunk'; turnId: string; text: string }
+  | {
+      type: 'toolCallStart';
+      turnId: string;
+      toolCallId: string;
+      title: string;
+      filePath?: string;
+      kind?: string;
+    }
+  | {
+      type: 'toolCallEnd';
+      turnId: string;
+      toolCallId: string;
+      status: 'success' | 'error';
+      summary?: string;
+      filePath?: string;
+    }
+  | {
+      type: 'permissionRequest';
+      requestId: string;
+      title: string;
+      detail: string;
+      options: PermissionOptionView[];
+    }
+  | { type: 'turnEnd'; turnId: string }
+  | { type: 'error'; message: string };
