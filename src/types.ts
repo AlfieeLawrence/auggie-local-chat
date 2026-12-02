@@ -219,6 +219,13 @@ export interface CosmosIntegration {
   status: string;
 }
 
+export interface CosmosVfsEntry {
+  path: string;
+  fileId?: string;
+  updatedAt?: string;
+  deleted?: boolean;
+}
+
 export interface CosmosSnapshot {
   environmentId: string;
   environmentLabel: string;
@@ -234,6 +241,9 @@ export interface CosmosSnapshot {
   projects: CosmosProject[];
   integrations: CosmosIntegration[];
   status: string;
+  vfsPath: string;
+  vfsEntries: CosmosVfsEntry[];
+  vfsStatus: string;
 }
 
 export interface PermissionOptionView {
@@ -245,7 +255,13 @@ export interface PermissionOptionView {
 /** Messages sent FROM Webview TO Extension Host */
 export type WebviewToExtensionMessage =
   | { type: 'ready' }
-  | { type: 'sendPrompt'; prompt: string; attachments: ContextAttachment[] }
+  | {
+      type: 'sendPrompt';
+      prompt: string;
+      attachments: ContextAttachment[];
+      /** When set, overrides the includeActiveFileByDefault setting for this send. */
+      includeActiveFile?: boolean;
+    }
   | { type: 'attachImage'; name: string; mimeType: string; dataUrl: string }
   | { type: 'attachGitDiff' }
   | { type: 'attachTerminal' }
@@ -304,6 +320,11 @@ export type WebviewToExtensionMessage =
   | { type: 'pickCosmosFolder' }
   | { type: 'clearCosmosFolder' }
   | { type: 'refreshCosmos' }
+  | { type: 'listCosmosVfs'; path?: string }
+  | { type: 'uploadCosmosVfs'; vfsDirectory?: string }
+  | { type: 'downloadCosmosVfs'; path: string; fileId?: string }
+  | { type: 'deleteCosmosVfs'; path: string }
+  | { type: 'openCosmosVfsInBrowser'; path?: string }
   | { type: 'connectIntegration'; integrationId: string }
   | { type: 'setupWebAgent' }
   | { type: 'openSharedBrowser'; url?: string }

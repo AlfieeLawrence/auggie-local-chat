@@ -346,7 +346,7 @@ export async function collectCreditSummary(options: {
   try {
     if (options.includeHistory) {
       const listed = listedIds(
-        await runJson(['session', 'list', '--json', '--all', '-n', '12'], {
+        await runJson(['session', 'list', '--json', '--all', '-n', '40'], {
           cwd: options.workspaceRoot ?? undefined,
           auggiePath: options.auggiePath,
         }),

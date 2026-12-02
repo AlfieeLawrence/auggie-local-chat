@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Agentic chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -255,8 +255,8 @@
         },
         "auggieChat.includeActiveFileByDefault": {
           "type": "boolean",
-          "default": true,
-          "description": "Automatically attach the active editor file path as context."
+          "default": false,
+          "description": "When true, automatically attach the active editor file path as context on each send unless you mute the Open: chip."
         },
         "auggieChat.usdPerCredit": {
           "type": "number",

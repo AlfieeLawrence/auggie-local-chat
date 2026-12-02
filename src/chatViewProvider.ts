@@ -33,7 +33,10 @@ import {
   listCosmosProjects,
   pinCosmosSession as pinCosmosSessionCli,
   renameCosmosSession as renameCosmosSessionCli,
+  downloadCosmosVfsFile,
+  listCosmosVfsFiles,
   parseCosmosTranscript,
+  removeCosmosVfsFile,
   syncCosmosSession,
   unarchiveCosmosSession as unarchiveCosmosSessionCli,
   unpinCosmosSession as unpinCosmosSessionCli,
@@ -72,6 +75,7 @@ import type {
   CosmosIntegration,
   CosmosProject,
   CosmosSnapshot,
+  CosmosVfsEntry,
   CreditSummary,
   ExtensionToWebviewMessage,
   ModelId,
@@ -229,6 +233,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private experts: CosmosExpert[] = [];
   private agents: CosmosAgent[] = [];
   private cosmosStatus = 'Cosmos stays off until you choose it.';
+  private cosmosVfsPath = '';
+  private cosmosVfsEntries: CosmosVfsEntry[] = [];
+  private cosmosVfsStatus = 'Open Cosmos Files to browse the Augment VFS.';
   private pendingCosmos = false;
   private readonly extraWebviews = new Set<vscode.Webview>();
   private controlPanel?: vscode.WebviewPanel;
@@ -749,7 +756,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           attachments = await this.uploadExplicitAttachments(attachments);
         }
         const cfg = getConfig();
-        if (cfg.includeActiveFileByDefault) {
+        const includeActiveFile =
+          typeof msg.includeActiveFile === 'boolean'
+            ? msg.includeActiveFile
+            : cfg.includeActiveFileByDefault;
+        if (includeActiveFile) {
           const active = activeFileInfo();
           if (active && !attachments.some((a) => a.path === active.path)) {
             attachments = [
@@ -1107,6 +1118,26 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case 'refreshCosmos':
         await this.refreshCosmos();
         await this.pushInitState();
+        break;
+
+      case 'listCosmosVfs':
+        await this.refreshCosmosVfs(msg.path);
+        break;
+
+      case 'uploadCosmosVfs':
+        await this.uploadToCosmosVfs(msg.vfsDirectory);
+        break;
+
+      case 'downloadCosmosVfs':
+        await this.downloadFromCosmosVfs(msg.path, msg.fileId);
+        break;
+
+      case 'deleteCosmosVfs':
+        await this.deleteFromCosmosVfs(msg.path);
+        break;
+
+      case 'openCosmosVfsInBrowser':
+        await this.openCosmosVfsInBrowser(msg.path);
         break;
 
       case 'connectIntegration':
@@ -2141,7 +2172,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
     this.post(msg);
 
-    void this.refreshUsage(true).then(async () => {
+    // Give Auggie a moment to flush session stats before attributing credits.
+    void new Promise((resolve) => setTimeout(resolve, 900)).then(() => this.refreshUsage(true)).then(async () => {
       const sessionCredits = this.usage.sessionCredits;
       const creditDelta = creditBaseline !== null && sessionCredits !== null
         ? Math.max(0, sessionCredits - creditBaseline)
@@ -2153,15 +2185,10 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         sessionCredits,
         unit: this.usage.sessionUnit,
       });
-      if (
-        creditDelta !== null &&
-        creditDelta > 0 &&
-        route?.modelId &&
-        !isAutoSelection(route.modelId)
-      ) {
+      if (creditDelta !== null && creditDelta > 0 && route?.modelId && !isAutoSelection(route.modelId)) {
         recordModelCreditUsage(this.usageLedgerPath, {
           modelId: route.modelId,
-          modelLabel: route.modelLabel,
+          modelLabel: route.modelLabel || route.modelId,
           provider: route.provider,
           creditDelta,
         });
@@ -3195,6 +3222,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       projects: this.projects,
       integrations: this.integrations,
       status: this.cosmosStatus,
+      vfsPath: this.cosmosVfsPath,
+      vfsEntries: this.cosmosVfsEntries,
+      vfsStatus: this.cosmosVfsStatus,
     };
   }
 
@@ -3308,8 +3338,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.cloudMode = surface === 'cosmos';
     this.pendingCosmos = false;
     await this.saveChatConfig('cloudMode', this.cloudMode);
+    if (surface === 'local') {
+      // Leaving Cosmos — drop the bound cloud agent so Local starts a clean chat.
+      this.cosmosAgentId = '';
+      await this.saveChatConfig('cosmosAgentId', '');
+    }
     // Keep the user's Private toggle across Local↔Cosmos switches.
     this.syncRuntime();
+    // Clear the visible transcript so the other surface's chat does not carry over.
+    this.post({ type: 'sessionHistory', messages: [] });
     if (this.auth.phase === 'ok' && wasCloud !== this.cloudMode) {
       await this.manager.restart();
     }
@@ -3317,6 +3354,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       void this.refreshCosmos();
     }
     await this.pushInitState();
+    this.post({
+      type: 'notice',
+      message:
+        surface === 'cosmos'
+          ? 'Switched to Cosmos. Open a Cosmos chat from History or start a new one.'
+          : 'Switched to Local. Previous Cosmos transcript stays in Cosmos History.',
+    });
   }
 
   private async setCloudStreaming(enabled: boolean): Promise<void> {
@@ -3521,6 +3565,126 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.cosmosStatus = `Could not load Cosmos options (${message}).`;
     }
     this.post({ type: 'cosmosUpdated', cosmos: this.cosmosSnapshot() });
+  }
+
+  private async refreshCosmosVfs(pathHint?: string): Promise<void> {
+    const nextPath = (pathHint ?? this.cosmosVfsPath).replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    this.cosmosVfsPath = nextPath.replace(/\/+$/, '');
+    this.cosmosVfsStatus = 'Loading Cosmos files…';
+    this.post({ type: 'cosmosUpdated', cosmos: this.cosmosSnapshot() });
+    try {
+      const cfg = getConfig();
+      const all = await listCosmosVfsFiles({ auggiePath: cfg.auggiePath });
+      const prefix = this.cosmosVfsPath ? `${this.cosmosVfsPath}/` : '';
+      this.cosmosVfsEntries = all.filter((entry) => {
+        if (!prefix) {
+          return true;
+        }
+        return entry.path === this.cosmosVfsPath || entry.path.startsWith(prefix);
+      });
+      this.cosmosVfsStatus = this.cosmosVfsEntries.length
+        ? `${this.cosmosVfsEntries.length} item${this.cosmosVfsEntries.length === 1 ? '' : 's'} under ${
+            this.cosmosVfsPath || 'Cosmos root'
+          }.`
+        : 'No versioned Cosmos files yet. Upload from here or save from the Cosmos website.';
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.cosmosVfsEntries = [];
+      this.cosmosVfsStatus = `Could not list Cosmos files (${message}).`;
+    }
+    this.post({ type: 'cosmosUpdated', cosmos: this.cosmosSnapshot() });
+  }
+
+  private async uploadToCosmosVfs(vfsDirectory?: string): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: true,
+      canSelectFolders: false,
+      canSelectMany: true,
+      openLabel: 'Upload to Cosmos',
+      title: 'Upload files to Cosmos VFS',
+    });
+    if (!picked?.length) {
+      return;
+    }
+    const directory = (vfsDirectory ?? this.cosmosVfsPath).replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    const cfg = getConfig();
+    let uploaded = 0;
+    for (const uri of picked) {
+      const localPath = uri.fsPath;
+      const remotePath = directory
+        ? `${directory}/${path.basename(localPath)}`
+        : this.remotePathFor(localPath);
+      try {
+        await uploadCosmosFile({
+          auggiePath: cfg.auggiePath,
+          localPath,
+          remotePath,
+        });
+        uploaded += 1;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.post({ type: 'notice', message: `Could not upload ${path.basename(localPath)} (${message}).` });
+      }
+    }
+    if (uploaded) {
+      this.post({
+        type: 'notice',
+        message: `Uploaded ${uploaded} file${uploaded === 1 ? '' : 's'} to Cosmos.`,
+      });
+      await this.refreshCosmosVfs(directory);
+    }
+  }
+
+  private async downloadFromCosmosVfs(vfsPath: string, fileId?: string): Promise<void> {
+    const target = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(os.homedir(), path.basename(vfsPath) || 'cosmos-file')),
+      saveLabel: 'Save from Cosmos',
+      title: 'Download Cosmos file',
+    });
+    if (!target) {
+      return;
+    }
+    try {
+      await downloadCosmosVfsFile({
+        auggiePath: getConfig().auggiePath,
+        localPath: target.fsPath,
+        fileId,
+        vfsPath,
+      });
+      this.post({ type: 'notice', message: `Saved ${path.basename(vfsPath)} to ${target.fsPath}.` });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.post({ type: 'error', message: `Could not download ${vfsPath} (${message}).` });
+    }
+  }
+
+  private async deleteFromCosmosVfs(vfsPath: string): Promise<void> {
+    const confirmed = await vscode.window.showWarningMessage(
+      `Delete Cosmos file “${vfsPath}”?`,
+      { modal: true },
+      'Delete',
+    );
+    if (confirmed !== 'Delete') {
+      return;
+    }
+    try {
+      await removeCosmosVfsFile({
+        auggiePath: getConfig().auggiePath,
+        vfsPath,
+      });
+      this.post({ type: 'notice', message: `Deleted ${vfsPath} from Cosmos.` });
+      await this.refreshCosmosVfs(this.cosmosVfsPath);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.post({ type: 'error', message: `Could not delete ${vfsPath} (${message}).` });
+    }
+  }
+
+  private async openCosmosVfsInBrowser(vfsPath?: string): Promise<void> {
+    const base = getConfig().cosmosBaseUrl.replace(/\/$/, '');
+    const relative = (vfsPath ?? this.cosmosVfsPath).replace(/^[/\\]+/, '').replace(/\\/g, '/');
+    const url = relative ? `${base}/files/${relative.split('/').map(encodeURIComponent).join('/')}` : `${base}/files`;
+    await vscode.env.openExternal(vscode.Uri.parse(url));
   }
 
   private async setCosmosFolder(folder: string): Promise<void> {

@@ -87,7 +87,7 @@ const state = {
   workspaceRoot: null as string | null,
   extraWorkspaces: [] as string[],
   activeFile: null as ActiveFileInfo | null,
-  includeActiveFile: true,
+  includeActiveFile: false,
   model: 'auto' as ModelId,
   models: [] as ModelOption[],
   thinkingEffort: 'medium' as ThinkingEffort,
@@ -121,6 +121,9 @@ const state = {
     integrations: [] as Array<{ id: string; status: string }>,
     status: '',
     pending: false,
+    vfsPath: '',
+    vfsEntries: [] as Array<{ path: string; fileId?: string; updatedAt?: string; deleted?: boolean }>,
+    vfsStatus: '',
   },
   cosmosHistoryFilter: '',
   cosmosShowArchived: false,
@@ -403,6 +406,9 @@ function mountChat(): void {
   const historyBtn = iconButton('☰', 'Saved sessions', () => {
     state.historyOpen = !state.historyOpen;
     renderHistoryMenu();
+    if (state.historyOpen && state.surface === 'cosmos') {
+      post({ type: 'refreshCosmos' });
+    }
   });
   historyBtn.id = 'history-button';
   const tasksBtn = iconButton('◌', 'Background tasks', () => {
@@ -590,7 +596,9 @@ function mountChat(): void {
           return;
         }
         state.escalationHold = false;
+        state.interruptPrompt = null;
         setStreaming(false);
+        drainQueue();
       }, 2500);
     } else {
       void submit();
@@ -1853,10 +1861,10 @@ function deliverPrompt(prompt: string): void {
   feed.appendChild(user);
   feed.scrollTop = feed.scrollHeight;
   const attachments = [...state.attachments];
-  state.includeActiveFile = true;
+  const includeActiveFile = state.includeActiveFile;
   renderChips();
   setStreaming(true);
-  post({ type: 'sendPrompt', prompt, attachments });
+  post({ type: 'sendPrompt', prompt, attachments, includeActiveFile });
 }
 
 function interruptWith(prompt: string): void {
@@ -2282,7 +2290,12 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.cloudMode = msg.cloudMode;
       state.surface = msg.surface ?? (msg.cloudMode ? 'cosmos' : 'local');
       if (msg.cosmos) {
-        state.cosmos = msg.cosmos;
+        state.cosmos = {
+          ...msg.cosmos,
+          vfsPath: msg.cosmos.vfsPath ?? '',
+          vfsEntries: msg.cosmos.vfsEntries ?? [],
+          vfsStatus: msg.cosmos.vfsStatus ?? '',
+        };
       }
       state.enableToolSearch = msg.enableToolSearch;
       state.mcpServers = msg.mcpServers;
@@ -2376,12 +2389,21 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       break;
 
     case 'cosmosUpdated':
-      state.cosmos = msg.cosmos;
-      if (state.historyOpen) {
+      state.cosmos = {
+        ...msg.cosmos,
+        vfsPath: msg.cosmos.vfsPath ?? '',
+        vfsEntries: msg.cosmos.vfsEntries ?? [],
+        vfsStatus: msg.cosmos.vfsStatus ?? '',
+      };
+      // Avoid wiping Select-mode mid multi-select (same as local sessionsUpdated).
+      if (state.historyOpen && !state.historySelectMode) {
         renderHistoryMenu();
       }
       if (state.controlsOpen) {
         renderControlsMenu();
+      }
+      if (app.dataset.surface === 'control') {
+        renderControl();
       }
       break;
 
@@ -2428,7 +2450,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'activeFileChanged':
       state.activeFile = msg.activeFile;
-      state.includeActiveFile = true;
+      // Keep mute/include choice; do not force-attach on every editor focus change.
       renderChips();
       break;
 
@@ -2834,6 +2856,7 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
     return;
   }
   menu.innerHTML = '';
+  const agent = kind === 'cosmos' ? state.cosmos.agents.find((item) => item.id === id) : undefined;
 
   addSessionMenuItem(menu, 'Open', () => {
     state.historyOpen = false;
@@ -3794,6 +3817,9 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
   state.surfaceTransitioning = true;
   app.classList.add('surface-changing');
   state.surface = surface;
+  // Don't carry the previous surface's transcript into the other pane.
+  clearFeed(true);
+  state.agentChanges = [];
   renderSurfaceChrome();
   renderChips();
   renderHistoryMenu();
@@ -4178,6 +4204,130 @@ function renderControl(): void {
   setup.addEventListener('click', () => post({ type: 'setupWebAgent' }));
   webCard.appendChild(setup);
   scroll.appendChild(webCard);
+
+  const filesCard = controlCard('COSMOS FILES');
+  filesCard.appendChild(
+    el(
+      'div',
+      'cosmos-hint',
+      'Browse the Augment Cosmos VFS (same file space as the website). PC paths still attach to chat; Cosmos paths live here.',
+    ),
+  );
+  const pathRow = el('div', 'cosmos-row');
+  const pathInput = document.createElement('input');
+  pathInput.className = 'gitlab-url';
+  pathInput.type = 'text';
+  pathInput.placeholder = 'cosmos/path or folder';
+  pathInput.value = state.cosmos.vfsPath || '';
+  pathInput.setAttribute('aria-label', 'Cosmos VFS path');
+  const goPath = el('button', 'text-button', 'Open') as HTMLButtonElement;
+  goPath.type = 'button';
+  const openPath = () => {
+    const raw = pathInput.value.trim().replace(/^cosmos[/\\]/i, '').replace(/\\/g, '/');
+    post({ type: 'listCosmosVfs', path: raw });
+  };
+  goPath.addEventListener('click', openPath);
+  pathInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      openPath();
+    }
+  });
+  pathRow.append(pathInput, goPath);
+  filesCard.appendChild(pathRow);
+  const fileActions = el('div', 'cosmos-row');
+  const refreshFiles = el('button', 'text-button', 'Refresh') as HTMLButtonElement;
+  refreshFiles.type = 'button';
+  refreshFiles.addEventListener('click', () => post({ type: 'listCosmosVfs', path: state.cosmos.vfsPath }));
+  const uploadFiles = el('button', 'choice-chip', 'Upload…') as HTMLButtonElement;
+  uploadFiles.type = 'button';
+  uploadFiles.addEventListener('click', () =>
+    post({ type: 'uploadCosmosVfs', vfsDirectory: state.cosmos.vfsPath || undefined }),
+  );
+  const openWeb = el('button', 'text-button', 'Open on website') as HTMLButtonElement;
+  openWeb.type = 'button';
+  openWeb.addEventListener('click', () =>
+    post({ type: 'openCosmosVfsInBrowser', path: state.cosmos.vfsPath || undefined }),
+  );
+  fileActions.append(refreshFiles, uploadFiles, openWeb);
+  filesCard.appendChild(fileActions);
+  if (state.cosmos.vfsPath) {
+    const up = el('button', 'text-button', '← Parent folder') as HTMLButtonElement;
+    up.type = 'button';
+    up.addEventListener('click', () => {
+      const parent = state.cosmos.vfsPath.replace(/\/?[^/]+\/?$/, '');
+      post({ type: 'listCosmosVfs', path: parent });
+    });
+    filesCard.appendChild(up);
+  }
+  filesCard.appendChild(el('div', 'cosmos-hint', state.cosmos.vfsStatus || 'Click Refresh to load Cosmos files.'));
+  const fileList = el('div', 'credit-model-list');
+  const cwd = state.cosmos.vfsPath.replace(/\/+$/, '');
+  const prefix = cwd ? `${cwd}/` : '';
+  const folders = new Set<string>();
+  const files: Array<{ path: string; fileId?: string; name: string }> = [];
+  for (const entry of state.cosmos.vfsEntries ?? []) {
+    if (entry.deleted) {
+      continue;
+    }
+    if (cwd && entry.path === cwd) {
+      files.push({ path: entry.path, fileId: entry.fileId, name: entry.path.split('/').pop() || entry.path });
+      continue;
+    }
+    if (prefix && !entry.path.startsWith(prefix)) {
+      continue;
+    }
+    const rest = prefix ? entry.path.slice(prefix.length) : entry.path;
+    const slash = rest.indexOf('/');
+    if (slash >= 0) {
+      folders.add(rest.slice(0, slash));
+    } else if (rest) {
+      files.push({ path: entry.path, fileId: entry.fileId, name: rest });
+    }
+  }
+  for (const folder of [...folders].sort()) {
+    const row = el('button', 'credit-model-row') as HTMLButtonElement;
+    row.type = 'button';
+    row.appendChild(el('strong', undefined, `📁 ${folder}`));
+    row.addEventListener('click', () => {
+      const next = prefix ? `${prefix}${folder}` : folder;
+      post({ type: 'listCosmosVfs', path: next });
+    });
+    fileList.appendChild(row);
+  }
+  for (const file of files.sort((a, b) => a.name.localeCompare(b.name))) {
+    const row = el('div', 'credit-model-row');
+    const title = el('button', 'text-button') as HTMLButtonElement;
+    title.type = 'button';
+    title.textContent = file.name;
+    title.title = file.path;
+    title.addEventListener('click', () =>
+      post({ type: 'downloadCosmosVfs', path: file.path, fileId: file.fileId }),
+    );
+    const actions = el('div', 'cosmos-row');
+    const copyPath = el('button', 'text-button', 'Copy path') as HTMLButtonElement;
+    copyPath.type = 'button';
+    copyPath.addEventListener('click', async () => {
+      try {
+        await navigator.clipboard.writeText(file.path);
+      } catch {
+        // ignore
+      }
+    });
+    const openFileWeb = el('button', 'text-button', 'Web') as HTMLButtonElement;
+    openFileWeb.type = 'button';
+    openFileWeb.addEventListener('click', () => post({ type: 'openCosmosVfsInBrowser', path: file.path }));
+    const remove = el('button', 'text-button danger', 'Delete') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.addEventListener('click', () => post({ type: 'deleteCosmosVfs', path: file.path }));
+    actions.append(copyPath, openFileWeb, remove);
+    row.append(title, actions);
+    fileList.appendChild(row);
+  }
+  if (!folders.size && !files.length) {
+    fileList.appendChild(el('div', 'cosmos-hint', 'No files in this folder yet.'));
+  }
+  filesCard.appendChild(fileList);
+  scroll.appendChild(filesCard);
 
   const modelCard = controlCard('MODEL');
   const details = el('details', 'model-dropdown') as HTMLDetailsElement;

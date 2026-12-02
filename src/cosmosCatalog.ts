@@ -8,7 +8,10 @@ import type {
   CosmosExpert,
   CosmosIntegration,
   CosmosProject,
+  CosmosVfsEntry,
 } from './types';
+
+export type { CosmosVfsEntry };
 
 function parseJson(text: string): unknown {
   const source = text.trim();
@@ -477,6 +480,15 @@ export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[
         metadata?.cwd,
       ].find((value) => typeof value === 'string' && value.trim());
       const status = String(row.status ?? row.state ?? '').toLowerCase();
+      if (
+        status === 'deleted' ||
+        status === 'tombstone' ||
+        status === 'tombstoned' ||
+        isTruthyFlag(row.deleted) ||
+        Boolean(row.deletedAt || row.deleted_at)
+      ) {
+        return null;
+      }
       const archived =
         isTruthyFlag(row.archived) ||
         isTruthyFlag(row.isArchived) ||
@@ -743,9 +755,38 @@ export function parseCosmosTranscript(
     return [];
   }
   const messages: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+
+  // JSONL / event dumps from cloud sync.
+  for (const line of source.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith('{')) {
+      continue;
+    }
+    try {
+      const row = JSON.parse(trimmed) as Record<string, unknown>;
+      const message = asRecord(row.message) ?? row;
+      const role = String(message.role ?? row.role ?? '').toLowerCase();
+      const body = flattenContent(message.content ?? row.content ?? row.text ?? message.text);
+      if (!body || (role && role !== 'user' && role !== 'assistant')) {
+        continue;
+      }
+      messages.push({
+        role: role === 'user' ? 'user' : 'assistant',
+        text: body.slice(0, 8000),
+      });
+    } catch {
+      // Skip non-conversation lines.
+    }
+  }
+  if (messages.length) {
+    return messages.slice(-40);
+  }
+
   const blocks = source.split(/\n\n+/);
   for (const block of blocks) {
-    const match = /^(user|assistant|note)\s*:\s*([\s\S]*)$/i.exec(block.trim());
+    const match =
+      /^(user|assistant|note)\s*:\s*([\s\S]*)$/i.exec(block.trim()) ||
+      /^##\s*(User|Auggie|Assistant)\b[\s\S]*?\n+([\s\S]*)$/i.exec(block.trim());
     if (!match) {
       continue;
     }
@@ -787,11 +828,184 @@ export async function syncCosmosSession(options: {
     };
   }
   const filePath = saved ? newestFile(saved) : null;
-  const text = filePath ? extractConversation(filePath) : '';
+  let text = filePath ? extractConversation(filePath) : '';
+  // Machine-created sessions sometimes land as multiple files; scan siblings.
+  if (!text && saved && fs.existsSync(saved)) {
+    try {
+      const entries = fs
+        .readdirSync(saved)
+        .map((name) => path.join(saved, name))
+        .filter((candidate) => fs.statSync(candidate).isFile())
+        .sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs);
+      for (const candidate of entries.slice(0, 8)) {
+        text = extractConversation(candidate);
+        if (text) {
+          break;
+        }
+      }
+    } catch {
+      // Keep empty text if the sync folder cannot be scanned.
+    }
+  }
   return {
     text,
     detail: text
-      ? `Brought Cosmos chat ${options.agentId} into this local chat.`
+      ? `Opened Cosmos chat ${options.agentId}.`
       : `Synced Cosmos chat ${options.agentId}, but no conversation text was found${saved ? ` in ${saved}` : ''}.`,
   };
+}
+
+export async function listCosmosVfsFiles(options: {
+  auggiePath: string;
+  filesystemId?: 'user' | 'org' | 'space';
+  spaceId?: string;
+  includeDeleted?: boolean;
+}): Promise<CosmosVfsEntry[]> {
+  const args = ['cloud', 'vfs', 'files', '--filesystem-id', options.filesystemId ?? 'user'];
+  if (options.spaceId) {
+    args.push('--space-id', options.spaceId);
+  }
+  if (options.includeDeleted) {
+    args.push('--all');
+  }
+  const result = await runAuggie(args, {
+    auggiePath: options.auggiePath,
+    timeoutMs: 45000,
+  });
+  const text = `${result.stdout}\n${result.stderr}`;
+  const parsed = parseJson(result.stdout);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : (asRecord(parsed)?.files as unknown[] | undefined) ??
+      (asRecord(parsed)?.items as unknown[] | undefined) ??
+      [];
+  const entries: CosmosVfsEntry[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(rows) && rows.length) {
+    for (const item of rows) {
+      const row = asRecord(item);
+      if (!row) {
+        continue;
+      }
+      const vfsPath = String(row.path ?? row.vfsPath ?? row.name ?? '')
+        .trim()
+        .replace(/^\/+/, '')
+        .replace(/\\/g, '/');
+      if (!vfsPath || seen.has(vfsPath)) {
+        continue;
+      }
+      seen.add(vfsPath);
+      entries.push({
+        path: vfsPath,
+        fileId: String(row.fileId ?? row.id ?? row.file_id ?? '').trim() || undefined,
+        updatedAt: String(row.updatedAt ?? row.modified ?? row.timestamp ?? '').trim() || undefined,
+        deleted: isTruthyFlag(row.deleted) || undefined,
+      });
+    }
+  } else {
+    for (const line of text.split(/\r?\n/)) {
+      const trimmed = line.trim();
+      if (!trimmed || /fetching files|no files|versions are created/i.test(trimmed)) {
+        continue;
+      }
+      const match =
+        /^(\S+)\s+([0-9a-f-]{8,})\b(.*)$/i.exec(trimmed) ||
+        /^([^\s].+?)\s{2,}(.+)$/.exec(trimmed) ||
+        /^(\S+)$/.exec(trimmed);
+      if (!match) {
+        continue;
+      }
+      const vfsPath = match[1].replace(/^\/+/, '').replace(/\\/g, '/');
+      if (!vfsPath || seen.has(vfsPath) || vfsPath.includes(' ')) {
+        // Prefer clean relative paths; skip noisy banner fragments.
+        if (!vfsPath.includes('/') && !/\.[a-z0-9]+$/i.test(vfsPath)) {
+          continue;
+        }
+      }
+      if (!vfsPath || seen.has(vfsPath)) {
+        continue;
+      }
+      seen.add(vfsPath);
+      entries.push({
+        path: vfsPath,
+        fileId: /[0-9a-f-]{8,}/i.test(match[2] ?? '') ? match[2] : undefined,
+        updatedAt: undefined,
+      });
+    }
+  }
+  return entries.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+export async function downloadCosmosVfsFile(options: {
+  auggiePath: string;
+  localPath: string;
+  fileId?: string;
+  vfsPath?: string;
+  filesystemId?: 'user' | 'org' | 'space';
+}): Promise<void> {
+  if (options.fileId) {
+    const result = await runAuggie(
+      ['cloud', 'vfs', 'get', options.fileId, '--output', options.localPath],
+      { auggiePath: options.auggiePath, timeoutMs: 60000 },
+    );
+    if (result.code === 0) {
+      return;
+    }
+  }
+  const vfsPath = (options.vfsPath ?? '').replace(/^\/+/, '');
+  if (!vfsPath) {
+    throw new Error('Missing Cosmos file id/path to download.');
+  }
+  const history = await runAuggie(
+    ['cloud', 'vfs', 'history', vfsPath, '--filesystem-id', options.filesystemId ?? 'user'],
+    { auggiePath: options.auggiePath, timeoutMs: 30000 },
+  );
+  const stamp =
+    history.stdout.match(/\d{4}-\d{2}-\d{2}T[\d:.]+Z?/)?.[0] ||
+    history.stdout.match(/\b\d{10,}\b/)?.[0] ||
+    '';
+  if (!stamp) {
+    throw new Error(
+      `${history.stdout}\n${history.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 400) ||
+        `No versions found for ${vfsPath}.`,
+    );
+  }
+  const checkout = await runAuggie(
+    [
+      'cloud',
+      'vfs',
+      'checkout',
+      vfsPath,
+      stamp,
+      '--output',
+      options.localPath,
+      '--filesystem-id',
+      options.filesystemId ?? 'user',
+    ],
+    { auggiePath: options.auggiePath, timeoutMs: 60000 },
+  );
+  if (checkout.code !== 0) {
+    throw new Error(
+      `${checkout.stdout}\n${checkout.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 400) ||
+        `Could not download ${vfsPath}.`,
+    );
+  }
+}
+
+export async function removeCosmosVfsFile(options: {
+  auggiePath: string;
+  vfsPath: string;
+  filesystemId?: 'user' | 'org' | 'space';
+}): Promise<void> {
+  const vfsPath = options.vfsPath.replace(/^\/+/, '');
+  const result = await runAuggie(
+    ['cloud', 'vfs', 'rm', vfsPath, '--filesystem-id', options.filesystemId ?? 'user'],
+    { auggiePath: options.auggiePath, timeoutMs: 30000 },
+  );
+  if (result.code !== 0) {
+    throw new Error(
+      `${result.stdout}\n${result.stderr}`.replace(/\s+/g, ' ').trim().slice(0, 400) ||
+        `Could not delete ${vfsPath}.`,
+    );
+  }
 }

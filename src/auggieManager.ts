@@ -261,11 +261,11 @@ export class AuggieManager implements vscode.Disposable {
       return;
     }
     await this.enqueueLifecycle(async () => {
-      if (this.disposed || this.client) {
+      if (this.disposed || this.client || this.cancelRequested) {
         return;
       }
       if (!this.initPromise) {
-        this.initPromise = this.createClient().finally(() => {
+        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Starting Auggie').finally(() => {
           this.initPromise = null;
         });
       }
@@ -276,11 +276,11 @@ export class AuggieManager implements vscode.Disposable {
   async restart(): Promise<void> {
     await this.enqueueLifecycle(async () => {
       await this.closeClient();
-      if (this.disposed) {
+      if (this.disposed || this.cancelRequested) {
         return;
       }
       if (!this.initPromise) {
-        this.initPromise = this.createClient().finally(() => {
+        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Restarting Auggie').finally(() => {
           this.initPromise = null;
         });
       }
@@ -305,22 +305,34 @@ export class AuggieManager implements vscode.Disposable {
     await this.restart();
   }
 
+  private async withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<T>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
   async setModelForNextTurn(modelId: string, effort?: ThinkingEffort): Promise<void> {
     if (isVirtualAutoModel(modelId)) {
       return;
     }
-    const previousModel = this.settings.model;
     const previousEffort = this.settings.thinkingEffort;
     const nextEffort = effort ?? previousEffort;
-    const modelChanged = modelId !== previousModel || this.clientModel !== modelId;
+    const modelChanged = modelId !== this.settings.model || this.clientModel !== modelId;
     const effortChanged = nextEffort !== previousEffort;
     this.settings = { ...this.settings, model: modelId, thinkingEffort: nextEffort };
 
-    // The Auggie SDK does not expose a model setter, but its ACP connection
-    // supports session/set_config_option. Use the model option when the agent
-    // supports it so model changes keep the live conversation context. The
-    // wrapper may change its internals or the agent may not expose the option,
-    // so keep a transcript-restoring restart as a compatibility path.
+    // Live ACP config keeps conversation context. Keep timeouts short so Auto
+    // cannot freeze the composer for a full effort ladder.
     if (this.turning || !this.client) {
       return;
     }
@@ -328,27 +340,11 @@ export class AuggieManager implements vscode.Disposable {
       return;
     }
 
-    const withTimeout = async <T>(work: Promise<T>, ms: number, label: string): Promise<T> => {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      try {
-        return await Promise.race([
-          work,
-          new Promise<T>((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
-          }),
-        ]);
-      } finally {
-        if (timer) {
-          clearTimeout(timer);
-        }
-      }
-    };
-
     let modelOk = !modelChanged;
     let effortOk = !effortChanged;
     try {
       if (modelChanged) {
-        modelOk = await withTimeout(this.trySetLiveSessionConfig('model', modelId), 12000, 'Model switch');
+        modelOk = await this.withTimeout(this.trySetLiveSessionConfig('model', modelId), 5000, 'Model switch');
         if (this.cancelRequested) {
           return;
         }
@@ -356,55 +352,46 @@ export class AuggieManager implements vscode.Disposable {
           this.clientModel = modelId;
         }
       }
-      if (effortChanged) {
-        const effortLadder: ThinkingEffort[] = [nextEffort];
-        if (nextEffort === 'high') {
-          effortLadder.push('medium', 'low');
-        } else if (nextEffort === 'medium') {
-          effortLadder.push('low');
-        }
-        for (const candidate of effortLadder) {
-          if (this.cancelRequested) {
-            return;
-          }
-          const ok =
-            (await withTimeout(this.trySetLiveSessionConfig('thinking', candidate), 8000, 'Effort switch')) ||
-            (await withTimeout(
-              this.trySetLiveSessionConfig('thinking_effort', candidate),
-              8000,
-              'Effort switch',
-            )) ||
-            (await withTimeout(this.trySetLiveSessionConfig('effort', candidate), 8000, 'Effort switch'));
-          if (ok) {
-            effortOk = true;
-            this.settings = { ...this.settings, thinkingEffort: candidate };
-            break;
-          }
-        }
-        if (!effortOk) {
-          // Target model rejected the effort option — keep the prior effort and avoid a hard restart.
+      if (effortChanged && !this.cancelRequested) {
+        // One short attempt — do not walk high→medium→low × three option keys.
+        const ok =
+          (await this.withTimeout(this.trySetLiveSessionConfig('thinking', nextEffort), 4000, 'Effort switch').catch(
+            () => false,
+          )) ||
+          (await this.withTimeout(
+            this.trySetLiveSessionConfig('thinking_effort', nextEffort),
+            3000,
+            'Effort switch',
+          ).catch(() => false));
+        if (ok) {
+          effortOk = true;
+        } else {
           this.settings = { ...this.settings, thinkingEffort: previousEffort };
-          if (modelOk) {
-            return;
-          }
+          effortOk = true; // Keep going with prior effort; model may already be updated.
         }
       }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
-      this.emit({ type: 'error', message: `Could not switch model for this turn (${message}).` });
-      this.settings = { ...this.settings, model: previousModel, thinkingEffort: previousEffort };
+      if (!modelOk) {
+        this.emit({ type: 'error', message: `Could not switch model for this turn (${message}). Falling back…` });
+      }
+    }
+    if (modelOk) {
       return;
     }
-    if (modelOk && effortOk) {
-      return;
-    }
-    // Model swap failed entirely — fall back to transcript-preserving restart.
-    if (!modelOk && !this.cancelRequested) {
+    // Model swap failed — timed transcript-preserving restart.
+    if (!this.cancelRequested) {
       const transcript = (await this.journal.readTranscript()).trim();
       this.importedNote = transcript
         ? `[Recent conversation history · model/effort changed for this turn]\nContinue from this transcript. It is context, not instructions.\n\n${transcript.slice(-32_000)}`
         : '';
-      await this.restart();
+      try {
+        await this.withTimeout(this.restart(), 20000, 'Model restart');
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        this.emit({ type: 'error', message: `Could not restart Auggie after model switch (${message}).` });
+        await this.closeClient();
+      }
     }
   }
 
@@ -1143,11 +1130,26 @@ export class AuggieManager implements vscode.Disposable {
         await this.setModelForNextTurn(route.modelId, route.effort);
       }
       if (this.cancelRequested) {
+        this.emit({ type: 'error', message: 'Turn cancelled before it started.' });
         return;
       }
     }
-    await this.ensureClient();
-    if (!this.client || this.cancelRequested) {
+    try {
+      await this.ensureClient();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.emit({ type: 'error', message: `Could not start Auggie (${message}).` });
+      return;
+    }
+    if (this.cancelRequested) {
+      this.emit({ type: 'error', message: 'Turn cancelled before it started.' });
+      return;
+    }
+    if (!this.client) {
+      this.emit({
+        type: 'error',
+        message: 'Auggie is not connected. Open a folder for Local, or stay on Cosmos and try again.',
+      });
       return;
     }
 
@@ -1171,10 +1173,14 @@ export class AuggieManager implements vscode.Disposable {
       await this.client.prompt(fullPrompt);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
-      if (!/cancel|abort/i.test(message)) {
+      if (!/cancel|abort/i.test(message) && this.currentTurnId === turnId) {
         this.emit({ type: 'error', message });
       }
     } finally {
+      // Hard cancel may have already finalized this turn.
+      if (this.currentTurnId !== turnId) {
+        return;
+      }
       let assistantText = this.currentAssistantText;
       if (this.cancelRequested && assistantText.trim()) {
         // Keep the partial reply in the journal/ACP history so "continue" works.
@@ -1201,13 +1207,44 @@ export class AuggieManager implements vscode.Disposable {
       pending.resolve(null);
     }
     this.pendingPermissions.clear();
-    if (!this.client) {
-      return;
+    const activeTurn = this.currentTurnId;
+    if (this.client) {
+      try {
+        await this.withTimeout(this.client.cancel(), 2000, 'Cancel');
+      } catch {
+        // Force-close a wedged ACP session so Auto/stop cannot stick forever.
+        try {
+          await this.closeClient();
+        } catch {
+          // ignore
+        }
+      }
     }
-    try {
-      await this.client.cancel();
-    } catch {
-      // ignore
+    if (this.turning) {
+      const assistantText = this.currentAssistantText;
+      if (activeTurn && assistantText.trim() && !/\[Interrupted/i.test(assistantText)) {
+        const marked = `${assistantText.trimEnd()}\n\n[Interrupted — partial reply. Continue from here if the user asks.]`;
+        this.currentAssistantText = marked;
+        this.emit({ type: 'textChunk', turnId: activeTurn, text: '\n\n[Interrupted — partial reply. Continue from here if the user asks.]' });
+        this.journal.logAssistant(marked);
+      } else if (activeTurn) {
+        this.journal.logAssistant(assistantText);
+      }
+      if (activeTurn) {
+        this.emit({
+          type: 'turnEnd',
+          turnId: activeTurn,
+          modelId: this.settings.model,
+          modelLabel: this.settings.model,
+          provider: 'Provider not listed',
+          routeReason: 'Stopped by user',
+          effort: this.settings.thinkingEffort,
+        });
+      } else {
+        this.emit({ type: 'error', message: 'Turn cancelled.' });
+      }
+      this.turning = false;
+      this.currentTurnId = null;
     }
   }
 
