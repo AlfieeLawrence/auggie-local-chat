@@ -646,6 +646,10 @@ function mountChat(): void {
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       closeSessionMenu();
+      if (state.backgroundTaskMenuOpen) {
+        state.backgroundTaskMenuOpen = false;
+        renderBackgroundTasks();
+      }
     }
   });
   document.getElementById('history-popover')?.addEventListener('click', (event) => {
@@ -664,6 +668,13 @@ function mountChat(): void {
     }
     if (!document.getElementById('session-menu')?.contains(target)) {
       closeSessionMenu();
+    }
+    const inBackgroundTasks =
+      document.getElementById('background-tasks-button')?.contains(target) ||
+      document.getElementById('background-task-menu')?.contains(target);
+    if (!inBackgroundTasks && state.backgroundTaskMenuOpen) {
+      state.backgroundTaskMenuOpen = false;
+      renderBackgroundTasks();
     }
     if (!promptMenu.contains(target) && target !== textarea) {
       promptMenu.classList.remove('open');
@@ -3407,13 +3418,26 @@ function renderBackgroundTasks(): void {
   button.textContent = running ? `◌ ${running}` : '◌';
   button.title = running ? `${running} background task${running === 1 ? '' : 's'} running` : 'Background tasks';
   button.setAttribute('aria-label', button.title);
+  button.setAttribute('aria-expanded', state.backgroundTaskMenuOpen ? 'true' : 'false');
 
   document.getElementById('background-task-menu')?.remove();
   if (!state.backgroundTaskMenuOpen) return;
 
   const menu = el('div', 'background-task-menu');
   menu.id = 'background-task-menu';
-  menu.appendChild(el('div', 'background-task-menu-title', 'Background tasks'));
+  const titleRow = el('div', 'background-task-menu-header');
+  titleRow.appendChild(el('div', 'background-task-menu-title', 'Background tasks'));
+  const close = el('button', 'background-task-close', '×') as HTMLButtonElement;
+  close.type = 'button';
+  close.title = 'Close';
+  close.setAttribute('aria-label', 'Close background tasks');
+  close.addEventListener('click', (event) => {
+    event.stopPropagation();
+    state.backgroundTaskMenuOpen = false;
+    renderBackgroundTasks();
+  });
+  titleRow.appendChild(close);
+  menu.appendChild(titleRow);
   if (!state.backgroundTasks.length) {
     menu.appendChild(el('div', 'background-task-empty', 'No background tasks yet.'));
   }
@@ -3492,6 +3516,10 @@ document.addEventListener('keydown', (event) => {
   if (state.settingsOpen) {
     state.settingsOpen = false;
     renderStatus();
+  }
+  if (state.backgroundTaskMenuOpen) {
+    state.backgroundTaskMenuOpen = false;
+    renderBackgroundTasks();
   }
 });
 

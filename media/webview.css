@@ -2804,13 +2804,38 @@ body.status .status-dock.open {
   box-shadow: 0 16px 40px color-mix(in srgb, #000 35%, transparent);
 }
 
+.background-task-menu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 0 4px;
+}
+
 .background-task-menu-title {
-  padding: 2px 4px 6px;
+  padding: 2px 4px;
   color: var(--vscode-descriptionForeground);
   font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.background-task-close {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.background-task-close:hover {
+  background: var(--auggie-soft-2);
+  color: var(--vscode-foreground);
 }
 
 .background-task-row {

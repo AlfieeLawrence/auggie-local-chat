@@ -9,7 +9,6 @@ import {
   createAuggieWithPermissionHandler,
   type PermissionRequest,
 } from './sdkPermissionBridge';
-import { GIT_IDENTITY_RULE } from './gitIdentity';
 import { resolveSessionDirectory, SessionJournal } from './sessionJournal';
 import { createVscodeTools } from './vscodeTools';
 import type {
@@ -245,7 +244,9 @@ export class AuggieManager implements vscode.Disposable {
     source?: 'acp' | 'estimated' | 'cosmos' | 'stats';
   }): void {
     const live = this.tryReadLiveContextUsage();
-    if (live) {
+    // Prefer live ACP only when it reports real usage. A 0-token stub would hide
+    // the transcript estimate and leave the ring stuck at 0%.
+    if (live && live.used > 0) {
       const usage = this.journal.updateUsage(live.used, live.size, 'acp');
       this.emit({ type: 'contextUsage', usage });
       return;
@@ -282,6 +283,10 @@ export class AuggieManager implements vscode.Disposable {
     try {
       const raw = client?.getContextUsage?.() ?? client?.session?.getContextUsage?.();
       if (!raw) {
+        return null;
+      }
+      // Number(null) === 0, which falsely zeros the meter. Treat missing tokens as absent.
+      if (raw.tokens == null || raw.contextWindow == null) {
         return null;
       }
       const used = Number(raw.tokens);
@@ -358,6 +363,25 @@ export class AuggieManager implements vscode.Disposable {
         });
       }
       await this.initPromise;
+    });
+  }
+
+  /**
+   * Close the ACP client without starting a new one.
+   * Used when switching to Cosmos with no open agent — bare `--cloud` would
+   * create empty "starting" cloud sessions on every surface flip.
+   */
+  async disconnect(message = 'Open a Cosmos chat from History or start a new one.'): Promise<void> {
+    await this.enqueueLifecycle(async () => {
+      await this.closeClient();
+      if (this.disposed) {
+        return;
+      }
+      this.emit({
+        type: 'clientStatus',
+        ready: false,
+        message,
+      });
     });
   }
 
@@ -515,6 +539,16 @@ export class AuggieManager implements vscode.Disposable {
       this.emit({ type: 'sessionUpdated', session: this.journal.info() });
       this.emit({ type: 'contextUsage', usage: this.journal.contextUsage() });
       if (this.disposed) {
+        return;
+      }
+      // Defer bare `--cloud` until the first prompt so New Chat does not spawn
+      // empty Cosmos "starting" sessions on the website.
+      if (this.settings.cloudMode && !this.settings.cosmosAgentId?.trim()) {
+        this.emit({
+          type: 'clientStatus',
+          ready: true,
+          message: 'Ready — send a message to start a Cosmos chat.',
+        });
         return;
       }
       if (!this.initPromise) {
@@ -1058,7 +1092,9 @@ export class AuggieManager implements vscode.Disposable {
       autopilot:
         'Work autonomously toward the requested outcome. Verify changes and respect all permission prompts.',
     };
-    sections.push(GIT_IDENTITY_RULE.trim());
+    // Lead with the real user text so Cosmos titles/history match the website.
+    // Git identity stays on `--rule` only — never in the prompt body.
+    sections.push(`[User request]\n${prompt}`);
     sections.push(
       [
         '[Repository]',
@@ -1160,7 +1196,6 @@ export class AuggieManager implements vscode.Disposable {
     if (lines.length) {
       sections.push(`[Attached Context]\n${lines.join('\n')}`);
     }
-    sections.push(prompt);
     return sections.join('\n\n');
   }
 

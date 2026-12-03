@@ -623,7 +623,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.bootstrapped = true;
       // Start ACP/indexing in the background so the webview becomes usable
       // immediately. sendPrompt() also awaits this if the user types quickly.
-      void this.manager.ensureClient();
+      // Skip bare `--cloud` when Cosmos has no open agent — that spawns empty
+      // website sessions on every reload.
+      if (this.cloudMode && !this.cosmosAgentId.trim()) {
+        this.post({
+          type: 'clientStatus',
+          ready: false,
+          message: 'Open a Cosmos chat from History or start a new one.',
+        });
+      } else {
+        void this.manager.ensureClient();
+      }
       void this.refreshUsage(false);
       void this.refreshCosmos();
     } finally {
@@ -2174,6 +2184,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.post({ type: 'autoEscalationHold', turnId: msg.turnId });
     }
     this.post(msg);
+    void this.refreshContextMeter();
 
     // Give Auggie a moment to flush session stats before attributing credits.
     void new Promise((resolve) => setTimeout(resolve, 900)).then(() => this.refreshUsage(true)).then(async () => {
@@ -3387,19 +3398,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     // Clear the visible transcript so the other surface's chat does not carry over.
     this.post({ type: 'sessionHistory', messages: [] });
     if (this.auth.phase === 'ok' && wasCloud !== this.cloudMode) {
-      await this.manager.restart();
+      if (surface === 'cosmos' && !this.cosmosAgentId.trim()) {
+        // Bare `--cloud` on restart creates empty website sessions titled "starting".
+        // Stay disconnected until History open or the first message.
+        await this.manager.disconnect(
+          'Open a Cosmos chat from History or start a new one.',
+        );
+      } else {
+        await this.manager.restart();
+      }
     }
     if (surface === 'cosmos') {
       void this.refreshCosmos();
     }
     await this.pushInitState();
-    this.post({
-      type: 'notice',
-      message:
-        surface === 'cosmos'
-          ? 'Switched to Cosmos. Open a Cosmos chat from History or start a new one.'
-          : 'Switched to Local. Previous Cosmos transcript stays in Cosmos History.',
-    });
   }
 
   private async setCloudStreaming(enabled: boolean): Promise<void> {

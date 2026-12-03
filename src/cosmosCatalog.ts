@@ -2,6 +2,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { runAuggie } from './cliRunner';
+import { extractVisibleUserText, sanitizeCosmosDisplayName } from './gitIdentity';
 import type {
   CosmosAgent,
   CosmosEnvironment,
@@ -500,9 +501,10 @@ export async function listCosmosAgents(auggiePath: string): Promise<CosmosAgent[
         isTruthyFlag(row.isPinned) ||
         isTruthyFlag(row.is_pinned) ||
         pinned.has(id.toLowerCase());
+      const rawName = String(row.agentName ?? row.name ?? id);
       return {
         id,
-        name: String(row.agentName ?? row.name ?? id),
+        name: sanitizeCosmosDisplayName(rawName, id),
         updatedAt: String(row.updatedAt ?? row.lastUpdatedAt ?? row.createdAt ?? ''),
         projectId: String(row.projectId ?? row.project_id ?? project?.id ?? '').trim(),
         location: typeof location === 'string' ? location.trim() : '',
@@ -727,21 +729,29 @@ function extractConversation(filePath: string): string {
       const row = JSON.parse(trimmed) as Record<string, unknown>;
       const message = asRecord(row.message) ?? row;
       const role = String(message.role ?? row.role ?? '').trim();
-      const text = flattenContent(message.content ?? row.content ?? row.text);
+      let text = flattenContent(message.content ?? row.content ?? row.text);
       if (!text) {
         continue;
       }
       if (role && role !== 'user' && role !== 'assistant') {
         continue;
       }
-      parts.push(`${role || 'note'}: ${text.slice(0, 2000)}`);
+      if (role === 'user' || !role) {
+        text = extractVisibleUserText(text);
+      }
+      if (!text.trim()) {
+        continue;
+      }
+      // Keep the tail of long turns so the real reply is not truncated away.
+      const clipped = text.length > 4000 ? text.slice(-4000) : text;
+      parts.push(`${role || 'note'}: ${clipped}`);
     } catch {
       // Session files mix event types. Skip lines that are not conversation JSON.
     }
   }
-  const body = parts.slice(-30).join('\n\n');
+  const body = parts.slice(-40).join('\n\n');
   if (body) {
-    return body.slice(-12000);
+    return body.slice(-16000);
   }
   return `Cosmos session file: ${filePath}`;
 }
@@ -755,6 +765,21 @@ export function parseCosmosTranscript(
     return [];
   }
   const messages: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  const pushMessage = (role: 'user' | 'assistant', body: string) => {
+    const cleaned =
+      role === 'user' ? extractVisibleUserText(body) : body.trim();
+    if (!cleaned) {
+      return;
+    }
+    // Skip leaked rule-only user turns that never had a real request.
+    if (role === 'user' && /^#\s*Git identity\b/i.test(cleaned) && cleaned.length < 800) {
+      return;
+    }
+    messages.push({
+      role,
+      text: cleaned.slice(0, 8000),
+    });
+  };
 
   // JSONL / event dumps from cloud sync.
   for (const line of source.split(/\r?\n/)) {
@@ -770,10 +795,7 @@ export function parseCosmosTranscript(
       if (!body || (role && role !== 'user' && role !== 'assistant')) {
         continue;
       }
-      messages.push({
-        role: role === 'user' ? 'user' : 'assistant',
-        text: body.slice(0, 8000),
-      });
+      pushMessage(role === 'user' ? 'user' : 'assistant', body);
     } catch {
       // Skip non-conversation lines.
     }
@@ -795,15 +817,16 @@ export function parseCosmosTranscript(
     if (!body || roleRaw === 'note') {
       continue;
     }
-    messages.push({
-      role: roleRaw === 'user' ? 'user' : 'assistant',
-      text: body,
-    });
+    pushMessage(roleRaw === 'user' ? 'user' : 'assistant', body);
   }
   if (messages.length) {
     return messages;
   }
-  return [{ role: 'assistant', text: source.slice(0, 12000) }];
+  const fallback = extractVisibleUserText(source);
+  if (!fallback || /^#\s*Git identity\b/i.test(fallback)) {
+    return [];
+  }
+  return [{ role: 'assistant', text: fallback.slice(0, 12000) }];
 }
 
 export async function syncCosmosSession(options: {
