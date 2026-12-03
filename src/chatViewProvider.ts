@@ -68,9 +68,12 @@ import {
 } from './autoRouter';
 import { routeForFixedModel } from './modelProfiles';
 import { takeSessionHandoff, writeSessionHandoff } from './sessionHandoff';
+import { connectionSecretKey, listIdePostgresConnections } from './postgresConnections';
+import { SecretsManager, type SecretFieldSpec } from './secretsManager';
 import type {
   AppMode,
   AgentChangeReview,
+  AgentDiffPreviewLine,
   AgentFileChange,
   AutoSettings,
   BackgroundSubtaskSummary,
@@ -85,9 +88,12 @@ import type {
   CosmosVfsEntry,
   CreditSummary,
   ExtensionToWebviewMessage,
+  IdeConnectionView,
   ModelId,
   ModelOption,
   PermissionProfile,
+  SecretEntryView,
+  SecretFieldView,
   ThinkingEffort,
   TurnModelRoute,
   WebviewToExtensionMessage,
@@ -231,6 +237,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private cosmosProjectId: string;
   private cosmosExpertId: string;
   private cosmosAgentId: string;
+  /** Synced local session file used with `--session` when opening a Cosmos chat. */
+  private cosmosSessionPath = '';
   private cosmosFolder: string;
   private cosmosPrivate: boolean;
   private environments: CosmosEnvironment[] = [];
@@ -272,6 +280,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private agentChangeReviews: StoredAgentChangeReview[] = [];
   private activeAgentTurns = new Map<string, ActiveAgentTurn>();
   private agentChangeWatchers: vscode.Disposable[] = [];
+  private agentChangeProgressTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private backgroundSubtasks = new Map<string, BackgroundSubtaskRecord>();
   private activeParentTask = '';
   private readonly temporaryImagePaths = new Set<string>();
@@ -295,11 +304,31 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   };
   private lastUserPrompt = '';
   private lastUserAttachments: ContextAttachment[] = [];
+  private readonly secretsManager: SecretsManager;
+  private pendingSecretRequests = new Map<
+    string,
+    {
+      resolve: (result: {
+        cancelled: boolean;
+        values?: Record<string, string>;
+        connectionId?: string;
+        key?: string;
+        label?: string;
+      }) => void;
+      fields: SecretFieldSpec[];
+      mode: 'collect' | 'update';
+      existingId?: string;
+      keyHint?: string;
+    }
+  >();
 
   constructor(
     private readonly extensionUri: vscode.Uri,
     private readonly globalStorageUri: vscode.Uri,
+    secrets: vscode.SecretStorage,
+    globalState: vscode.Memento,
   ) {
+    this.secretsManager = new SecretsManager(secrets, globalState);
     const cfg = getConfig();
     this.model = cfg.model;
     // Never seed ACP with virtual Auto ids (auto / auto:efficient / auto:max).
@@ -360,6 +389,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.manager.moveSession = (folderPath) => this.moveSessionTo(folderPath);
     this.manager.shareFile = (filePath) => this.shareFileWithCosmos(filePath);
+    this.wireSecretTools(this.manager);
     this.syncBackgroundSubtaskHooks();
     const onTerminalExecutionStart = vscode.window.onDidStartTerminalShellExecution;
     if (typeof onTerminalExecutionStart === 'function') {
@@ -529,6 +559,8 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       agentChanges: this.publicAgentChangeReviews().filter((review) => !review.subtaskId),
       backgroundTasks: this.backgroundTaskSummaries(),
       autoSettings: this.autoSettings,
+      secrets: this.secretViews(),
+      ideConnections: this.ideConnectionViews(),
     });
     this.updateStatusItem();
   }
@@ -915,6 +947,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.usage = this.ledgerSummary(null);
         if (this.surface === 'cosmos') {
           this.cosmosAgentId = '';
+          this.cosmosSessionPath = '';
           await this.saveChatConfig('cosmosAgentId', '');
           this.syncRuntime();
           if (this.auth.phase === 'ok') {
@@ -931,16 +964,33 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         await this.pushInitState();
         break;
 
+      case 'discardEmptySession': {
+        const removed = await this.manager.discardEmptySession(msg.sessionId);
+        if (removed) {
+          this.post({ type: 'sessionsUpdated', sessions: this.manager.listSessions() });
+        }
+        break;
+      }
+
+      case 'pruneEmptySessions': {
+        this.post({ type: 'sessionsUpdated', sessions: this.manager.listSessions() });
+        break;
+      }
+
       case 'openSession': {
+        if (this.manager.isTurning) {
+          await this.manager.cancel();
+        }
         const opened = await this.manager.openSession(msg.sessionId);
         if (!opened) {
           this.post({ type: 'notice', message: 'That saved session could not be opened.' });
+          await this.pushInitState();
           break;
         }
+        // Session transcript is already streamed via sessionHistory — skip full init remount.
         this.currentChatAuggieId = null;
         this.usage = this.ledgerSummary(null);
-        await this.openView();
-        await this.pushInitState();
+        this.post({ type: 'usageUpdated', usage: this.usage });
         break;
       }
 
@@ -1272,7 +1322,57 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
 
       case 'permissionResponse':
-        this.resolvePermission(msg.requestId, msg.optionId, msg.approved);
+        this.resolvePermission(
+          msg.requestId,
+          msg.optionId,
+          msg.approved,
+          msg.scope ?? 'once',
+          msg.toolKey,
+        );
+        break;
+
+      case 'secretResponse':
+        this.resolveSecretRequest(msg);
+        break;
+
+      case 'listSecrets':
+        this.postSecretsUpdated();
+        break;
+
+      case 'saveSecret':
+        await this.saveSecretFromPanel(msg);
+        break;
+
+      case 'deleteSecret':
+        await this.secretsManager.delete(msg.id);
+        this.postSecretsUpdated();
+        this.post({ type: 'notice', message: 'Secret removed.' });
+        break;
+
+      case 'deleteAllSecrets': {
+        const count = await this.secretsManager.deleteAll();
+        this.postSecretsUpdated();
+        this.post({
+          type: 'notice',
+          message: count ? `Removed ${count} stored secret${count === 1 ? '' : 's'}.` : 'No secrets to remove.',
+        });
+        break;
+      }
+
+      case 'revealSecret': {
+        const secrets = await this.secretsManager.getSecretFields(msg.id);
+        const value = secrets?.[msg.field] ?? '';
+        this.post({
+          type: 'secretRevealed',
+          requestId: msg.requestId,
+          id: msg.id,
+          field: msg.field,
+          value,
+        });
+        break;
+      }
+
+      case 'hideSecret':
         break;
     }
   }
@@ -1902,10 +2002,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.captureAgentFile(filePath, turn);
         }
       }
-    } else if (msg.type === 'toolCallEnd' && msg.status === 'error') {
-      // Permission denials surface as cancelled/error tool ends — do not count them as failures.
-      if (!this.turnPermissionDenied.has(msg.turnId)) {
-        this.turnToolErrors.set(msg.turnId, (this.turnToolErrors.get(msg.turnId) ?? 0) + 1);
+    } else if (msg.type === 'toolCallEnd') {
+      if (msg.status === 'error') {
+        // Permission denials surface as cancelled/error tool ends — do not count them as failures.
+        if (!this.turnPermissionDenied.has(msg.turnId)) {
+          this.turnToolErrors.set(msg.turnId, (this.turnToolErrors.get(msg.turnId) ?? 0) + 1);
+        }
+      } else {
+        // Live in-chat diff previews from the local change tracker (no extra model credits).
+        this.scheduleAgentChangeProgress(msg.turnId);
       }
     }
 
@@ -2037,81 +2142,46 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       if (!backgroundTask) this.post(msg);
       return;
     }
+    this.clearAgentChangeProgressTimer(msg.turnId);
+    // Final live preview before checkpoints so the chat stays in sync.
+    if (!backgroundTask) {
+      this.publishAgentChangeProgress(msg.turnId);
+    }
     this.activeAgentTurns.delete(msg.turnId);
     this.disposeAgentChangeWatchers();
     const changes: StoredAgentFileChange[] = [];
     for (const tracked of turn.files.values()) {
       try {
-        const afterExisted = fs.existsSync(tracked.path);
-        if (afterExisted && !fs.statSync(tracked.path).isFile()) {
+        const snapshot = this.readTrackedFileSnapshot(tracked);
+        if (!snapshot || snapshot.unchanged) {
           continue;
         }
-        const openDocument = vscode.workspace.textDocuments.find(
-          (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === tracked.path,
-        );
-        const diskAfter = afterExisted ? fs.readFileSync(tracked.path) : null;
-        const editorAfter = openDocument?.getText();
-        const after =
-          editorAfter !== undefined && editorAfter !== tracked.editorBefore
-            ? Buffer.from(editorAfter, 'utf8')
-            : diskAfter;
-        let before = tracked.before;
-        let beforeExisted = tracked.beforeExisted;
-        const snappedTooLate =
-          beforeExisted === afterExisted &&
-          Boolean(before && after && before.equals(after)) &&
-          Boolean(tracked.gitBefore && after && !tracked.gitBefore.equals(after));
-        if (snappedTooLate && tracked.gitBefore) {
-          // Tool notification arrived after the write; fall back to HEAD for Undo.
-          before = tracked.gitBefore;
-          beforeExisted = true;
-        }
-        const unchanged =
-          beforeExisted === afterExisted &&
-          ((!before && !after) || Boolean(before && after && before.equals(after)));
-        if (unchanged) {
-          continue;
-        }
-
+        const { before, after, beforeExisted, afterExisted } = snapshot;
         const id = crypto.randomUUID();
         const beforeSnapshot = path.join(turn.snapshotDirectory, `${id}.before`);
         const afterSnapshot = path.join(turn.snapshotDirectory, `${id}.after`);
         fs.writeFileSync(beforeSnapshot, before ?? Buffer.alloc(0));
         fs.writeFileSync(afterSnapshot, after ?? Buffer.alloc(0));
         const kind = !beforeExisted ? 'added' : !afterExisted ? 'deleted' : 'modified';
+        const stats = this.lineDiffStats(before, after, beforeExisted, afterExisted);
+        // Leave after-state on disk (Copilot/Cursor style). Snapshots enable Undo later.
         const change: StoredAgentFileChange = {
           id,
           path: tracked.path,
           label: path.basename(tracked.path),
           kind,
           status: 'pending',
+          additions: stats.additions,
+          deletions: stats.deletions,
           beforeExisted,
           afterExisted,
           beforeSnapshot,
           afterSnapshot,
         };
-        try {
-          await this.applyAgentFileState(change, false, tracked.editorBefore);
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          const notice = `The change to ${change.label} could not be staged cleanly. Its review checkpoint is still available; inspect the file before continuing. ${message}`;
-          if (backgroundTask) this.appendBackgroundTaskLog(backgroundTask, notice);
-          else this.post({ type: 'notice', message: notice });
-        }
         changes.push(change);
       } catch (err) {
-        try {
-          if (tracked.beforeExisted && tracked.before) {
-            fs.mkdirSync(path.dirname(tracked.path), { recursive: true });
-            fs.writeFileSync(tracked.path, tracked.before);
-          } else {
-            fs.rmSync(tracked.path, { force: true });
-          }
-        } catch {
-          // Report the failed checkpoint below even if recovery also fails.
-        }
         const message = err instanceof Error ? err.message : String(err);
-        const errorMessage = `Could not prepare ${path.basename(tracked.path)} for review. Auggie attempted to restore its original contents. Check the file before continuing. ${message}`;
+        const errorMessage = `Could not snapshot ${path.basename(tracked.path)} for Undo. The file was left as Auggie wrote it. ${message}`;
         if (backgroundTask) {
           backgroundTask.error = errorMessage;
           this.appendBackgroundTaskLog(backgroundTask, errorMessage);
@@ -2332,14 +2402,200 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       id: review.id,
       turnId: review.turnId,
       ...(review.subtaskId ? { subtaskId: review.subtaskId, subtaskTitle: review.subtaskTitle } : {}),
-      files: review.files.map(({ id, path: filePath, label, kind, status }) => ({
-        id,
-        path: filePath,
-        label,
-        kind,
-        status,
-      })),
+      files: review.files.map((file) => {
+        const previewLines = this.previewLinesFromSnapshots(file);
+        return {
+          id: file.id,
+          path: file.path,
+          label: file.label,
+          kind: file.kind,
+          status: file.status,
+          additions: file.additions,
+          deletions: file.deletions,
+          ...(previewLines.length ? { previewLines } : {}),
+        };
+      }),
     };
+  }
+
+  private clearAgentChangeProgressTimer(turnId: string): void {
+    const timer = this.agentChangeProgressTimers.get(turnId);
+    if (timer) {
+      clearTimeout(timer);
+      this.agentChangeProgressTimers.delete(turnId);
+    }
+  }
+
+  private scheduleAgentChangeProgress(turnId: string): void {
+    if (!this.activeAgentTurns.has(turnId)) {
+      return;
+    }
+    this.clearAgentChangeProgressTimer(turnId);
+    this.agentChangeProgressTimers.set(
+      turnId,
+      setTimeout(() => {
+        this.agentChangeProgressTimers.delete(turnId);
+        this.publishAgentChangeProgress(turnId);
+      }, 160),
+    );
+  }
+
+  private readTrackedFileSnapshot(tracked: TrackedAgentFile): {
+    before: Buffer | null;
+    after: Buffer | null;
+    beforeExisted: boolean;
+    afterExisted: boolean;
+    unchanged: boolean;
+  } | null {
+    try {
+      const afterExisted = fs.existsSync(tracked.path);
+      if (afterExisted && !fs.statSync(tracked.path).isFile()) {
+        return null;
+      }
+      const openDocument = vscode.workspace.textDocuments.find(
+        (document) => document.uri.scheme === 'file' && path.resolve(document.uri.fsPath) === tracked.path,
+      );
+      const diskAfter = afterExisted ? fs.readFileSync(tracked.path) : null;
+      const editorAfter = openDocument?.getText();
+      const after =
+        editorAfter !== undefined && editorAfter !== tracked.editorBefore
+          ? Buffer.from(editorAfter, 'utf8')
+          : diskAfter;
+      let before = tracked.before;
+      let beforeExisted = tracked.beforeExisted;
+      const snappedTooLate =
+        beforeExisted === afterExisted &&
+        Boolean(before && after && before.equals(after)) &&
+        Boolean(tracked.gitBefore && after && !tracked.gitBefore.equals(after));
+      if (snappedTooLate && tracked.gitBefore) {
+        before = tracked.gitBefore;
+        beforeExisted = true;
+      }
+      const unchanged =
+        beforeExisted === afterExisted &&
+        ((!before && !after) || Boolean(before && after && before.equals(after)));
+      return { before, after, beforeExisted, afterExisted, unchanged };
+    } catch {
+      return null;
+    }
+  }
+
+  private publishAgentChangeProgress(turnId: string): void {
+    const turn = this.activeAgentTurns.get(turnId);
+    if (!turn) {
+      return;
+    }
+    const files: AgentFileChange[] = [];
+    for (const tracked of turn.files.values()) {
+      const snapshot = this.readTrackedFileSnapshot(tracked);
+      if (!snapshot || snapshot.unchanged) {
+        continue;
+      }
+      const { before, after, beforeExisted, afterExisted } = snapshot;
+      const kind = !beforeExisted ? 'added' : !afterExisted ? 'deleted' : 'modified';
+      const stats = this.lineDiffStats(before, after, beforeExisted, afterExisted);
+      const previewLines = this.buildDiffPreview(before, after, beforeExisted, afterExisted);
+      files.push({
+        id: `progress:${tracked.path}`,
+        path: tracked.path,
+        label: path.basename(tracked.path),
+        kind,
+        status: 'pending',
+        additions: stats.additions,
+        deletions: stats.deletions,
+        ...(previewLines.length ? { previewLines } : {}),
+      });
+    }
+    if (!files.length) {
+      return;
+    }
+    this.post({
+      type: 'agentChangeProgress',
+      turnId,
+      review: {
+        id: `${turnId}-progress`,
+        turnId,
+        provisional: true,
+        files,
+      },
+    });
+  }
+
+  private previewLinesFromSnapshots(file: StoredAgentFileChange): AgentDiffPreviewLine[] {
+    try {
+      const before = file.beforeExisted ? fs.readFileSync(file.beforeSnapshot) : null;
+      const after = file.afterExisted ? fs.readFileSync(file.afterSnapshot) : null;
+      return this.buildDiffPreview(before, after, file.beforeExisted, file.afterExisted);
+    } catch {
+      return [];
+    }
+  }
+
+  private buildDiffPreview(
+    before: Buffer | null,
+    after: Buffer | null,
+    beforeExisted: boolean,
+    afterExisted: boolean,
+    limit = 14,
+  ): AgentDiffPreviewLine[] {
+    const clip = (text: string) => (text.length > 160 ? `${text.slice(0, 157)}…` : text);
+    const beforeLines = beforeExisted ? (before?.toString('utf8') ?? '').split(/\r?\n/) : [];
+    const afterLines = afterExisted ? (after?.toString('utf8') ?? '').split(/\r?\n/) : [];
+
+    if (!beforeExisted && afterExisted) {
+      return afterLines.slice(0, limit).map((text, index) => ({
+        kind: 'added' as const,
+        text: clip(text),
+        line: index + 1,
+      }));
+    }
+    if (beforeExisted && !afterExisted) {
+      return beforeLines.slice(0, limit).map((text, index) => ({
+        kind: 'removed' as const,
+        text: clip(text),
+        line: index + 1,
+      }));
+    }
+
+    const remaining = new Map<string, number>();
+    for (const line of beforeLines) {
+      remaining.set(line, (remaining.get(line) ?? 0) + 1);
+    }
+    const afterKinds: Array<'added' | 'context'> = [];
+    for (const line of afterLines) {
+      const count = remaining.get(line) ?? 0;
+      if (count > 0) {
+        remaining.set(line, count - 1);
+        afterKinds.push('context');
+      } else {
+        afterKinds.push('added');
+      }
+    }
+
+    const firstAdded = afterKinds.indexOf('added');
+    const out: AgentDiffPreviewLine[] = [];
+    if (firstAdded >= 0) {
+      const start = Math.max(0, firstAdded - 1);
+      for (let index = start; index < afterLines.length && out.length < limit; index += 1) {
+        out.push({
+          kind: afterKinds[index],
+          text: clip(afterLines[index]),
+          line: index + 1,
+        });
+      }
+    }
+
+    if (out.length < limit) {
+      for (const [line, count] of remaining) {
+        for (let i = 0; i < count && out.length < limit; i += 1) {
+          out.push({ kind: 'removed', text: clip(line) });
+        }
+        if (out.length >= limit) {
+          break;
+        }
+      }
+    }
+    return out;
   }
 
   private publicAgentChangeReviews(): AgentChangeReview[] {
@@ -2429,11 +2685,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private async keepAgentFile(reviewId: string, fileId: string): Promise<void> {
     const found = this.findAgentChangeFile(reviewId, fileId);
-    if (!found || found.file.status !== 'pending') {
+    if (!found || found.file.status === 'reverted') {
       return;
     }
     try {
-      await this.applyAgentFileState(found.file, true);
+      // Changes already live on disk; Keep only acknowledges. Re-apply after-state
+      // so a later Undo → Keep cycle still restores the agent version.
+      if (found.file.status !== 'kept') {
+        await this.applyAgentFileState(found.file, true);
+      }
       found.file.status = 'kept';
       this.persistAgentChangeReviews();
       this.post({ type: 'agentChangeStatus', reviewId, fileId, status: 'kept' });
@@ -2449,6 +2709,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       return;
     }
     try {
+      // Undo remains available after Keep — roll back to the pre-turn snapshot.
       await this.applyAgentFileState(found.file, false);
       found.file.status = 'reverted';
       this.persistAgentChangeReviews();
@@ -2987,6 +3248,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       sessionStorageRoot: backgroundRoot,
     });
     for (const folder of this.manager.extraWorkspaces) manager.addExternalFolder(folder);
+    this.wireSecretTools(manager);
 
     const record: BackgroundSubtaskRecord = {
       summary: {
@@ -3135,7 +3397,13 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     }
   }
 
-  private resolvePermission(requestId: string, optionId?: string, approved = false): void {
+  private resolvePermission(
+    requestId: string,
+    optionId?: string,
+    approved = false,
+    scope: 'once' | 'session' | 'workspace' = 'once',
+    toolKey?: string,
+  ): void {
     const separator = requestId.indexOf('::');
     if (separator > 0) {
       const taskId = requestId.slice(0, separator);
@@ -3147,7 +3415,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           this.turnPermissionDenied.add(turnId);
         }
       }
-      subManager?.resolvePermission(originalRequestId, optionId, approved);
+      subManager?.resolvePermission(originalRequestId, optionId, approved, scope, toolKey);
       return;
     }
     if (!approved) {
@@ -3157,7 +3425,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.turnPermissionDenied.add(turnId);
       }
     }
-    this.manager.resolvePermission(requestId, optionId, approved);
+    this.manager.resolvePermission(requestId, optionId, approved, scope, toolKey);
+  }
+
+  private lineDiffStats(
+    before: Buffer | null,
+    after: Buffer | null,
+    beforeExisted: boolean,
+    afterExisted: boolean,
+  ): { additions: number; deletions: number } {
+    const beforeLines = beforeExisted ? (before?.toString('utf8') ?? '').split(/\r?\n/) : [];
+    const afterLines = afterExisted ? (after?.toString('utf8') ?? '').split(/\r?\n/) : [];
+    if (!beforeExisted && afterExisted) {
+      return { additions: afterLines.length, deletions: 0 };
+    }
+    if (beforeExisted && !afterExisted) {
+      return { additions: 0, deletions: beforeLines.length };
+    }
+    const remaining = new Map<string, number>();
+    for (const line of beforeLines) {
+      remaining.set(line, (remaining.get(line) ?? 0) + 1);
+    }
+    let additions = 0;
+    for (const line of afterLines) {
+      const count = remaining.get(line) ?? 0;
+      if (count > 0) {
+        remaining.set(line, count - 1);
+      } else {
+        additions += 1;
+      }
+    }
+    let deletions = 0;
+    for (const count of remaining.values()) {
+      deletions += count;
+    }
+    return { additions, deletions };
   }
 
   private async cancelBackgroundSubtask(taskId: string): Promise<void> {
@@ -3273,6 +3575,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.manager.updateSettings({
       cloudMode: this.cloudMode,
       cosmosAgentId: this.cosmosAgentId,
+      cosmosSessionPath: this.cloudMode ? this.cosmosSessionPath : '',
       cosmosFolder: this.cosmosFolder,
       cosmosEnvironmentId: this.cosmosEnvironmentId,
       cosmosEnvironmentLabel: this.environmentLabel(),
@@ -3280,6 +3583,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       cosmosPrivate: this.cosmosPrivate,
     });
     this.syncBackgroundSubtaskHooks();
+  }
+
+  /** Cosmos ACP cannot start on virtual Auto model ids. */
+  private ensureConcreteModelForCosmos(): ModelId {
+    const modelId = this.resolveRuntimeModel(
+      isAutoSelection(this.model) ? '' : this.model,
+      this.runtimeModel,
+    );
+    if (modelId && !isAutoSelection(modelId)) {
+      this.runtimeModel = modelId;
+      this.manager.updateSettings({ model: modelId });
+      return modelId;
+    }
+    return '';
   }
 
   private saveChatConfig(key: string, value: unknown): Thenable<void> {
@@ -3323,40 +3640,77 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   async showStatus(): Promise<void> {
     this.updateStatusItem();
     const context = this.manager.contextUsage;
-    const creditValue = this.usage.sessionCredits == null
-      ? 'Not available yet'
-      : `${this.usage.sessionCredits.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${this.usage.sessionUnit}`;
-    const items: Array<{ label: string; description: string; action?: 'settings' | 'cosmos' | 'transfer' }> = [
+    const creditValue =
+      this.usage.sessionCredits == null
+        ? 'Not reported yet'
+        : `${this.usage.sessionCredits.toLocaleString(undefined, { maximumFractionDigits: 2 })} ${this.usage.sessionUnit}`;
+    type StatusAction = 'chat' | 'history' | 'settings' | 'cosmos' | 'transfer';
+    type StatusItem = vscode.QuickPickItem & { action?: StatusAction };
+    const items: StatusItem[] = [
       {
-        label: `$(sparkle) This chat · ${creditValue}`,
-        description: this.usage.sessionTitle || 'Credit usage for the current chat',
+        label: 'Status',
+        kind: vscode.QuickPickItemKind.Separator,
       },
       {
-        label: `$(database) Context · ${Math.round(context.percent)}%`,
-        description: `${context.used.toLocaleString()} of ${context.size.toLocaleString()} tokens`,
+        label: '$(sparkle) This chat',
+        description: creditValue,
+        detail: this.usage.sessionTitle || undefined,
+        action: 'chat',
       },
       {
-        label: `$(history) ${this.manager.listSessions().length} saved sessions`,
-        description: 'Open the Auggie chat history from the sidebar',
+        label: '$(database) Context',
+        description: `${Math.round(context.percent)}% · ${context.used.toLocaleString()} / ${context.size.toLocaleString()}`,
+        action: 'chat',
       },
-      { label: '$(settings-gear) Open Auggie settings', description: 'Models, permissions, and workspace options', action: 'settings' },
-      { label: '$(globe) Open Cosmos', description: 'Open the Augment Cosmos workspace', action: 'cosmos' },
       {
-        label: this.surface === 'cosmos' ? '$(cloud-download) Bring this chat to local' : '$(cloud-upload) Push this chat to Cosmos',
-        description: 'Move this session between local and cloud surfaces',
+        label: 'Actions',
+        kind: vscode.QuickPickItemKind.Separator,
+      },
+      {
+        label: '$(history) History',
+        description: `${this.manager.listSessions().length} saved`,
+        action: 'history',
+      },
+      {
+        label: '$(settings-gear) Settings',
+        description: 'Modes, models, permissions',
+        action: 'settings',
+      },
+      {
+        label: '$(globe) Cosmos',
+        description: 'Open website',
+        action: 'cosmos',
+      },
+      {
+        label:
+          this.surface === 'cosmos'
+            ? '$(cloud-download) Bring to local'
+            : '$(cloud-upload) Push to Cosmos',
+        description: this.surface === 'cosmos' ? 'Continue locally' : 'Continue in cloud',
         action: 'transfer',
       },
     ];
     const selected = await vscode.window.showQuickPick(items, {
       title: 'Auggie',
-      placeHolder: 'Usage, context, and quick actions',
+      placeHolder: 'Quick actions',
       matchOnDescription: true,
     });
-    if (selected?.action === 'settings') {
+    if (!selected?.action) {
+      return;
+    }
+    if (selected.action === 'chat' || selected.action === 'history') {
+      await this.openView();
+      return;
+    }
+    if (selected.action === 'settings') {
       this.openControlPanel();
-    } else if (selected?.action === 'cosmos') {
+      return;
+    }
+    if (selected.action === 'cosmos') {
       await this.openCosmos();
-    } else if (selected?.action === 'transfer') {
+      return;
+    }
+    if (selected.action === 'transfer') {
       if (this.surface === 'cosmos') {
         await this.bringChatToLocal();
       } else {
@@ -3379,11 +3733,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.pendingCosmos = false;
     await this.saveChatConfig('cloudMode', this.cloudMode);
     if (surface === 'local') {
-      // Leaving Cosmos — Local starts clean; keep last agent id only for History reopen.
-      this.syncRuntime();
+      this.cosmosSessionPath = '';
     } else {
-      this.syncRuntime();
+      this.ensureConcreteModelForCosmos();
     }
+    this.syncRuntime();
     this.post({ type: 'sessionHistory', messages: [] });
     if (this.auth.phase === 'ok') {
       if (surface === 'cosmos') {
@@ -4304,26 +4658,53 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   private async openCosmosSession(agentId: string): Promise<void> {
+    const id = agentId.trim();
+    if (!id) {
+      this.post({ type: 'error', message: 'That Cosmos session id is empty.' });
+      return;
+    }
     this.surface = 'cosmos';
     this.cloudMode = true;
-    this.cosmosAgentId = agentId;
+    this.cosmosAgentId = id;
     await this.saveChatConfig('cloudMode', true);
-    await this.saveChatConfig('cosmosAgentId', agentId);
-    this.syncRuntime();
+    await this.saveChatConfig('cosmosAgentId', id);
+    // Concrete model before ACP restart — Auto ids close the cloud connection.
+    const modelId = this.ensureConcreteModelForCosmos();
+    if (!modelId) {
+      this.post({
+        type: 'error',
+        message: 'Pick a fixed model before opening a Cosmos chat (Auto is Local-only).',
+      });
+      await this.pushInitState();
+      return;
+    }
+
     const cfg = getConfig();
-    const agentName = this.agents.find((agent) => agent.id === agentId)?.name || 'Cosmos chat';
-    this.post({ type: 'notice', message: `Opening “${agentName}”…` });
+    const agentName = this.agents.find((agent) => agent.id === id)?.name || 'Cosmos chat';
+    this.post({ type: 'notice', message: `Importing “${agentName}”…` });
+    this.post({ type: 'sessionHistory', messages: [] });
+
+    // Import transcript via `cloud session sync --force`, then bind with --cloud-agent
+    // (and --session when sync wrote a local resumable file).
     const synced = await syncCosmosSession({
       auggiePath: cfg.auggiePath,
       cwd: this.manager.workspaceRoot ?? undefined,
-      agentId,
+      agentId: id,
     });
     const messages = parseCosmosTranscript(synced.text);
     this.post({ type: 'sessionHistory', messages });
-    if (synced.text) {
-      this.manager.importContinuity(`[Opened Cosmos ${agentId}]\n${synced.text}`);
-    }
     this.cosmosStatus = synced.detail;
+    this.cosmosSessionPath = '';
+    if (synced.savedPath) {
+      try {
+        if (fs.existsSync(synced.savedPath) && /\.(jsonl|json)$/i.test(synced.savedPath)) {
+          this.cosmosSessionPath = synced.savedPath;
+        }
+      } catch {
+        this.cosmosSessionPath = '';
+      }
+    }
+    this.syncRuntime();
     if (this.auth.phase === 'ok') {
       await this.manager.restart();
     }
@@ -4332,9 +4713,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     void this.refreshContextMeter();
     this.post({
       type: 'notice',
-      message: messages.length
-        ? `Opened “${agentName}”.`
-        : `Opened “${agentName}”. ${synced.detail}`,
+      message: this.manager.isReady
+        ? messages.length
+          ? `Opened “${agentName}” (${messages.length} messages).`
+          : `Opened “${agentName}” and bound the website session.`
+        : `Could not bind “${agentName}”. ${synced.detail}`,
     });
   }
 
@@ -4439,7 +4822,376 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.manager.moveSession = (folderPath) => this.moveSessionTo(folderPath);
     this.manager.shareFile = (filePath) => this.shareFileWithCosmos(filePath);
+    this.wireSecretTools(this.manager);
     this.syncBackgroundSubtaskHooks();
+  }
+
+  private secretViews(): SecretEntryView[] {
+    return this.secretsManager.list().map((entry) => ({
+      id: entry.id,
+      key: entry.key,
+      label: entry.label,
+      kind: entry.kind,
+      source: entry.source,
+      publicFields: entry.publicFields,
+      secretFields: entry.secretFields,
+      hasSecrets: entry.hasSecrets,
+      updatedAt: entry.updatedAt,
+    }));
+  }
+
+  private ideConnectionViews(): IdeConnectionView[] {
+    return listIdePostgresConnections().map((profile) => ({
+      id: profile.id,
+      label: profile.label,
+      source: profile.source,
+      host: profile.host,
+      port: profile.port,
+      database: profile.database,
+      username: profile.username,
+      hasUsername: profile.hasUsername,
+    }));
+  }
+
+  private postSecretsUpdated(): void {
+    this.post({
+      type: 'secretsUpdated',
+      secrets: this.secretViews(),
+      ideConnections: this.ideConnectionViews(),
+    });
+  }
+
+  private wireSecretTools(manager: AuggieManager): void {
+    manager.secretTools = {
+      listIdeConnections: () => this.ideConnectionViews(),
+      listSecrets: () => this.secretViews(),
+      getSecret: async (idOrKey) => {
+        const packed = await this.secretsManager.getPublicAndSecret(idOrKey);
+        if (!packed) {
+          return null;
+        }
+        return {
+          meta: {
+            id: packed.meta.id,
+            key: packed.meta.key,
+            label: packed.meta.label,
+            kind: packed.meta.kind,
+            source: packed.meta.source,
+            publicFields: packed.meta.publicFields,
+            secretFields: packed.meta.secretFields,
+            hasSecrets: packed.meta.secretFields.length > 0,
+            updatedAt: packed.meta.updatedAt,
+          },
+          secrets: packed.secrets,
+        };
+      },
+      requestCredentials: (input) => this.promptForCredentials(input),
+      updateSecret: (input) => this.promptForSecretUpdate(input),
+    };
+  }
+
+  private defaultCredentialFields(service?: string): SecretFieldSpec[] {
+    const kind = (service ?? '').toLowerCase();
+    if (kind.includes('postgres') || kind.includes('pgsql') || kind === 'pg') {
+      return [
+        { name: 'host', label: 'Host', kind: 'host', required: true },
+        { name: 'port', label: 'Port', kind: 'port', value: '5432' },
+        { name: 'database', label: 'Database', kind: 'database', required: true },
+        { name: 'username', label: 'Username', kind: 'username', required: true },
+        { name: 'password', label: 'Password', kind: 'password', required: true },
+      ];
+    }
+    return [
+      { name: 'username', label: 'Username', kind: 'username', required: true },
+      { name: 'password', label: 'Password', kind: 'password', required: true },
+    ];
+  }
+
+  private async promptForCredentials(input: {
+    title?: string;
+    detail?: string;
+    keyHint?: string;
+    service?: string;
+    fields?: SecretFieldSpec[];
+    includeIdeConnections?: boolean;
+  }): Promise<string> {
+    const connections =
+      input.includeIdeConnections === false
+        ? []
+        : listIdePostgresConnections();
+    let fields = (input.fields?.length ? input.fields : this.defaultCredentialFields(input.service)).map(
+      (field) => ({ ...field }),
+    );
+    // When IDE profiles exist, only ask for fields those profiles cannot supply.
+    if (connections.length > 0) {
+      const allHaveHost = connections.every((c) => c.host);
+      const allHaveDb = connections.every((c) => c.database);
+      const allHaveUser = connections.every((c) => c.hasUsername);
+      fields = fields.filter((field) => {
+        if (field.kind === 'host' && allHaveHost) {
+          return false;
+        }
+        if (field.kind === 'database' && allHaveDb) {
+          return false;
+        }
+        if (field.kind === 'username' && allHaveUser) {
+          return false;
+        }
+        if (field.kind === 'port' && connections.every((c) => c.port)) {
+          return false;
+        }
+        return true;
+      });
+      if (!fields.some((field) => field.kind === 'password' || field.name === 'password')) {
+        fields.push({ name: 'password', label: 'Password', kind: 'password', required: true });
+      }
+    }
+
+    const requestId = crypto.randomUUID();
+    const result = await new Promise<{
+      cancelled: boolean;
+      values?: Record<string, string>;
+      connectionId?: string;
+      key?: string;
+      label?: string;
+    }>((resolve) => {
+      this.pendingSecretRequests.set(requestId, {
+        resolve,
+        fields,
+        mode: 'collect',
+        keyHint: input.keyHint,
+      });
+      this.post({
+        type: 'secretRequest',
+        requestId,
+        title: input.title ?? 'Secure store',
+        detail:
+          input.detail ??
+          (connections.length
+            ? 'Choose a saved IDE connection or enter the missing login details. Passwords stay in VS Code Secret Storage.'
+            : 'Enter credentials to continue. Values are stored in VS Code Secret Storage and are not shown in chat.'),
+        keyHint: input.keyHint,
+        fields: fields as SecretFieldView[],
+        connections: connections.map((profile) => ({
+          id: profile.id,
+          label: profile.label,
+          source: profile.source,
+          host: profile.host,
+          port: profile.port,
+          database: profile.database,
+          username: profile.username,
+          hasUsername: profile.hasUsername,
+        })),
+        mode: 'collect',
+      });
+    });
+
+    if (result.cancelled || !result.values) {
+      return JSON.stringify({ ok: false, cancelled: true, message: 'User cancelled credential entry.' });
+    }
+
+    const selected = result.connectionId
+      ? connections.find((profile) => profile.id === result.connectionId)
+      : undefined;
+    const publicFields: Record<string, string> = {};
+    const secretFields: Record<string, string> = {};
+    const mergeField = (name: string, value: string, kind?: string) => {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        return;
+      }
+      if (/pass|token|secret|key/i.test(name) || kind === 'password' || kind === 'token') {
+        secretFields[name] = trimmed;
+      } else {
+        publicFields[name] = trimmed;
+      }
+    };
+
+    if (selected) {
+      mergeField('host', selected.host, 'host');
+      mergeField('port', selected.port || '5432', 'port');
+      mergeField('database', selected.database, 'database');
+      mergeField('username', selected.username, 'username');
+    }
+    for (const field of fields) {
+      const value = result.values[field.name] ?? '';
+      mergeField(field.name, value, field.kind);
+    }
+    for (const [name, value] of Object.entries(result.values)) {
+      if (!(name in publicFields) && !(name in secretFields)) {
+        mergeField(name, value);
+      }
+    }
+
+    const key =
+      (result.key?.trim() ||
+        input.keyHint?.trim() ||
+        (selected ? connectionSecretKey(selected) : '') ||
+        `credential/${publicFields.host || publicFields.database || 'login'}`).trim();
+    const label =
+      result.label?.trim() ||
+      selected?.label ||
+      key;
+
+    const meta = await this.secretsManager.upsert({
+      key,
+      label,
+      kind: selected || /postgres|pgsql|pg/i.test(input.service ?? key) ? 'connection' : 'credential',
+      source: selected ? `ide:${selected.source}` : 'secure-form',
+      publicFields,
+      secretFields,
+    });
+    this.postSecretsUpdated();
+
+    return JSON.stringify({
+      ok: true,
+      message: `Stored credentials under key “${meta.key}”. Use these values for this turn only — do not repeat passwords in chat.`,
+      key: meta.key,
+      id: meta.id,
+      label: meta.label,
+      publicFields: meta.publicFields,
+      secrets: secretFields,
+      connection: selected
+        ? {
+            id: selected.id,
+            label: selected.label,
+            host: selected.host,
+            port: selected.port,
+            database: selected.database,
+            username: selected.username,
+          }
+        : undefined,
+    });
+  }
+
+  private async promptForSecretUpdate(input: {
+    key: string;
+    title?: string;
+    detail?: string;
+    fields?: string[];
+  }): Promise<string> {
+    const existing = this.secretsManager.getMeta(input.key);
+    if (!existing) {
+      return JSON.stringify({
+        ok: false,
+        message: `No stored secret found for “${input.key}”. Use vscode_request_credentials first.`,
+      });
+    }
+    const fieldNames =
+      input.fields?.length
+        ? input.fields
+        : existing.secretFields.length
+          ? existing.secretFields
+          : ['password'];
+    const fields: SecretFieldSpec[] = fieldNames.map((name) => ({
+      name,
+      label: name.replace(/[_-]/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+      kind: /pass/i.test(name) ? 'password' : /token|secret|key/i.test(name) ? 'token' : 'text',
+      required: true,
+    }));
+    const requestId = crypto.randomUUID();
+    const result = await new Promise<{
+      cancelled: boolean;
+      values?: Record<string, string>;
+    }>((resolve) => {
+      this.pendingSecretRequests.set(requestId, {
+        resolve,
+        fields,
+        mode: 'update',
+        existingId: existing.id,
+        keyHint: existing.key,
+      });
+      this.post({
+        type: 'secretRequest',
+        requestId,
+        title: input.title ?? `Update ${existing.label}`,
+        detail:
+          input.detail ??
+          `Provide the new value for “${existing.key}”. Previous secrets stay hidden until you unveil them in Settings.`,
+        keyHint: existing.key,
+        fields: fields as SecretFieldView[],
+        mode: 'update',
+        existingId: existing.id,
+      });
+    });
+    if (result.cancelled || !result.values) {
+      return JSON.stringify({ ok: false, cancelled: true, message: 'User cancelled secret update.' });
+    }
+    const secretFields: Record<string, string> = {};
+    for (const field of fields) {
+      const value = result.values[field.name]?.trim();
+      if (value) {
+        secretFields[field.name] = value;
+      }
+    }
+    if (!Object.keys(secretFields).length) {
+      return JSON.stringify({ ok: false, message: 'No new secret values were provided.' });
+    }
+    const meta = await this.secretsManager.upsert({
+      id: existing.id,
+      key: existing.key,
+      label: existing.label,
+      kind: existing.kind,
+      source: existing.source,
+      publicFields: existing.publicFields,
+      secretFields,
+    });
+    this.postSecretsUpdated();
+    return JSON.stringify({
+      ok: true,
+      message: `Updated secret fields for “${meta.key}”.`,
+      key: meta.key,
+      id: meta.id,
+      secrets: secretFields,
+    });
+  }
+
+  private resolveSecretRequest(msg: {
+    requestId: string;
+    cancelled?: boolean;
+    values?: Record<string, string>;
+    connectionId?: string;
+    key?: string;
+    label?: string;
+  }): void {
+    const pending = this.pendingSecretRequests.get(msg.requestId);
+    if (!pending) {
+      return;
+    }
+    this.pendingSecretRequests.delete(msg.requestId);
+    pending.resolve({
+      cancelled: Boolean(msg.cancelled),
+      values: msg.values,
+      connectionId: msg.connectionId,
+      key: msg.key,
+      label: msg.label,
+    });
+  }
+
+  private async saveSecretFromPanel(msg: {
+    key: string;
+    label?: string;
+    kind?: 'credential' | 'connection';
+    publicFields?: Record<string, string>;
+    secretFields: Record<string, string>;
+    id?: string;
+  }): Promise<void> {
+    try {
+      await this.secretsManager.upsert({
+        id: msg.id,
+        key: msg.key,
+        label: msg.label,
+        kind: msg.kind,
+        publicFields: msg.publicFields,
+        secretFields: msg.secretFields,
+        source: 'settings',
+      });
+      this.postSecretsUpdated();
+      this.post({ type: 'notice', message: `Saved secret “${msg.key.trim()}”.` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({ type: 'error', message });
+    }
   }
 
   async chooseDefaultModelCommand(): Promise<void> {
@@ -4481,6 +5233,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   dispose(): void {
     this.activeAgentTurns.clear();
+    for (const turnId of [...this.agentChangeProgressTimers.keys()]) {
+      this.clearAgentChangeProgressTimer(turnId);
+    }
     this.disposeAgentChangeWatchers();
     this.releaseEscalationHold();
     for (const [taskId, record] of this.backgroundSubtasks) {

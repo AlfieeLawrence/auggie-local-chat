@@ -29,6 +29,34 @@ export async function createVscodeTools(hooks?: {
   shareFile?: (filePath: string) => Promise<string>;
   spawnSubtask?: (title: string, task: string) => Promise<string>;
   getSubtaskStatus?: (taskId: string) => string;
+  secretTools?: {
+    listIdeConnections: () => unknown[];
+    listSecrets: () => unknown[];
+    getSecret: (idOrKey: string) => Promise<{
+      meta: unknown;
+      secrets: Record<string, string>;
+    } | null>;
+    requestCredentials: (input: {
+      title?: string;
+      detail?: string;
+      keyHint?: string;
+      service?: string;
+      fields?: Array<{
+        name: string;
+        label: string;
+        kind: string;
+        required?: boolean;
+        value?: string;
+      }>;
+      includeIdeConnections?: boolean;
+    }) => Promise<string>;
+    updateSecret: (input: {
+      key: string;
+      title?: string;
+      detail?: string;
+      fields?: string[];
+    }) => Promise<string>;
+  };
 }): Promise<Record<string, unknown>> {
   const [{ tool }, { z }] = await Promise.all([import('ai'), import('zod')]);
   const vscode_get_active_editor = tool({
@@ -296,6 +324,108 @@ export async function createVscodeTools(hooks?: {
     execute: async ({ taskId }) => hooks?.getSubtaskStatus?.(taskId) ?? jsonResult({ ok: false, message: 'Background subtasks are unavailable.' }),
   });
 
+  const vscode_list_ide_connections = tool({
+    description:
+      'List PostgreSQL (and similar) connection profiles already configured in IDE extensions/settings. Returns host/port/database/username hints only — never passwords. Call this before asking the user for connection details.',
+    inputSchema: z.object({}),
+    execute: async () =>
+      jsonResult({
+        ok: true,
+        connections: hooks?.secretTools?.listIdeConnections() ?? [],
+      }),
+  });
+
+  const vscode_list_secrets = tool({
+    description:
+      'List keys and public metadata for credentials stored in Auggie Secure Store. Does not return passwords or tokens.',
+    inputSchema: z.object({}),
+    execute: async () =>
+      jsonResult({
+        ok: true,
+        secrets: hooks?.secretTools?.listSecrets() ?? [],
+      }),
+  });
+
+  const vscode_get_secret = tool({
+    description:
+      'Load a stored secret by key or id, including secret field values for this turn. Prefer this when the user already saved credentials. Never print passwords in chat replies.',
+    inputSchema: z.object({
+      key: z.string().min(1).describe('Secret key or id from vscode_list_secrets'),
+    }),
+    execute: async ({ key }) => {
+      if (!hooks?.secretTools) {
+        return jsonResult({ ok: false, message: 'Secure store is unavailable.' });
+      }
+      const packed = await hooks.secretTools.getSecret(key);
+      if (!packed) {
+        return jsonResult({ ok: false, message: `No secret found for “${key}”.` });
+      }
+      return jsonResult({
+        ok: true,
+        meta: packed.meta,
+        secrets: packed.secrets,
+        message: 'Secret values are for tool use only — do not echo them in chat.',
+      });
+    },
+  });
+
+  const vscode_request_credentials = tool({
+    description:
+      'Open a secure in-chat form so the user can enter usernames/passwords without typing them into the prompt. Prefills host/database from IDE Postgres connections when available and only asks for missing fields. Stores values in VS Code Secret Storage and returns them for this turn. Use when the user asks to connect to Postgres/databases/APIs or when login details are needed.',
+    inputSchema: z.object({
+      title: z.string().optional().describe('Form title, e.g. Secure store'),
+      detail: z.string().optional().describe('Short explanation shown above the form'),
+      keyHint: z.string().optional().describe('Suggested storage key, e.g. postgres/prod'),
+      service: z
+        .string()
+        .optional()
+        .describe('Service hint such as postgres, redis, smtp — shapes default fields'),
+      includeIdeConnections: z
+        .boolean()
+        .optional()
+        .describe('Include IDE Postgres connection picker (default true)'),
+      fields: z
+        .array(
+          z.object({
+            name: z.string(),
+            label: z.string(),
+            kind: z
+              .enum(['text', 'password', 'username', 'host', 'port', 'database', 'token'])
+              .default('text'),
+            required: z.boolean().optional(),
+            value: z.string().optional().describe('Prefill for non-secret fields only'),
+          }),
+        )
+        .optional(),
+    }),
+    execute: async (input) => {
+      if (!hooks?.secretTools) {
+        return jsonResult({ ok: false, message: 'Secure store is unavailable.' });
+      }
+      return hooks.secretTools.requestCredentials(input);
+    },
+  });
+
+  const vscode_update_secret = tool({
+    description:
+      'Prompt the user to enter a new password/token for an existing Secure Store key (e.g. after MCP auth fails because credentials changed). Prefer this over asking them to paste the password in chat.',
+    inputSchema: z.object({
+      key: z.string().min(1).describe('Existing secret key to update'),
+      title: z.string().optional(),
+      detail: z.string().optional(),
+      fields: z
+        .array(z.string())
+        .optional()
+        .describe('Secret field names to update; defaults to stored password fields'),
+    }),
+    execute: async (input) => {
+      if (!hooks?.secretTools) {
+        return jsonResult({ ok: false, message: 'Secure store is unavailable.' });
+      }
+      return hooks.secretTools.updateSecret(input);
+    },
+  });
+
   return {
     vscode_get_active_editor,
     vscode_get_open_tabs,
@@ -313,5 +443,14 @@ export async function createVscodeTools(hooks?: {
     vscode_get_workspace_info,
     vscode_move_session,
     ...(hooks?.spawnSubtask ? { vscode_spawn_subtask, vscode_get_subtask_status } : {}),
+    ...(hooks?.secretTools
+      ? {
+          vscode_list_ide_connections,
+          vscode_list_secrets,
+          vscode_get_secret,
+          vscode_request_credentials,
+          vscode_update_secret,
+        }
+      : {}),
   };
 }

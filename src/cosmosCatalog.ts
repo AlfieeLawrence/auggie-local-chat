@@ -695,7 +695,8 @@ function newestFile(dir: string, depth = 0): string | null {
       }
       continue;
     }
-    if (!/\.(jsonl|md|txt)$/i.test(entry.name)) {
+    // Prefer resumable session files (jsonl) over markdown dumps.
+    if (!/\.(jsonl|json|md|txt)$/i.test(entry.name)) {
       continue;
     }
     const mtime = fs.statSync(full).mtimeMs;
@@ -839,13 +840,52 @@ export function parseCosmosTranscript(
   return [{ role: 'assistant', text: fallback.slice(0, 12000) }];
 }
 
+function conversationFromSessionGet(value: unknown): string {
+  const row = asRecord(value);
+  if (!row) {
+    return '';
+  }
+  const candidates = [
+    row.messages,
+    row.conversation,
+    row.transcript,
+    row.history,
+    asRecord(row.session)?.messages,
+    asRecord(row.agent)?.messages,
+  ];
+  const parts: string[] = [];
+  for (const candidate of candidates) {
+    if (!Array.isArray(candidate)) {
+      continue;
+    }
+    for (const item of candidate) {
+      const message = asRecord(item) ?? {};
+      const role = String(message.role ?? message.author ?? '').toLowerCase();
+      const body = flattenContent(
+        message.content ?? message.text ?? message.message ?? message.body,
+      );
+      if (!body.trim()) {
+        continue;
+      }
+      const label =
+        role === 'user' || role === 'human' ? 'user' : role === 'assistant' || role === 'agent' ? 'assistant' : 'note';
+      parts.push(`${label}: ${body.slice(0, 4000)}`);
+    }
+    if (parts.length) {
+      break;
+    }
+  }
+  return parts.slice(-40).join('\n\n');
+}
+
 export async function syncCosmosSession(options: {
   auggiePath: string;
   cwd?: string;
   agentId: string;
-}): Promise<{ text: string; detail: string }> {
+}): Promise<{ text: string; detail: string; savedPath?: string }> {
+  const agentId = options.agentId.trim();
   const result = await runAuggie(
-    ['cloud', 'session', 'sync', '--agent-id', options.agentId, '--force'],
+    ['cloud', 'session', 'sync', '--agent-id', agentId, '--force'],
     {
       auggiePath: options.auggiePath,
       cwd: options.cwd,
@@ -853,38 +893,78 @@ export async function syncCosmosSession(options: {
     },
   );
   const output = `${result.stdout}\n${result.stderr}`.replace(/\u001b\[[0-9;]*m/g, '');
-  const saved = /Sessions saved to:\s*(.+)/.exec(output)?.[1]?.trim();
-  if (result.code !== 0 && !saved) {
+  const saved =
+    /Sessions saved to:\s*(.+)/i.exec(output)?.[1]?.trim() ||
+    /saved to:\s*(.+)/i.exec(output)?.[1]?.trim() ||
+    /Wrote .* to:\s*(.+)/i.exec(output)?.[1]?.trim();
+  let text = '';
+  let savedPath = saved || undefined;
+  if (saved) {
+    const filePath = newestFile(saved);
+    text = filePath ? extractConversation(filePath) : '';
+    if (!text && fs.existsSync(saved)) {
+      try {
+        const entries = fs
+          .readdirSync(saved)
+          .map((name) => path.join(saved, name))
+          .filter((candidate) => {
+            try {
+              return fs.statSync(candidate).isFile();
+            } catch {
+              return false;
+            }
+          })
+          .sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs);
+        for (const candidate of entries.slice(0, 12)) {
+          text = extractConversation(candidate);
+          if (text) {
+            savedPath = candidate;
+            break;
+          }
+        }
+      } catch {
+        // Keep empty text if the sync folder cannot be scanned.
+      }
+    } else if (filePath) {
+      savedPath = filePath;
+    }
+  }
+
+  // Fallback: session get --json often carries the live conversation when sync files are sparse.
+  if (!text) {
+    try {
+      const got = await runAuggie(['cloud', 'session', 'get', agentId, '--json'], {
+        auggiePath: options.auggiePath,
+        cwd: options.cwd,
+        timeoutMs: 45000,
+      });
+      text = conversationFromSessionGet(parseJson(got.stdout));
+      if (!text) {
+        const parsedMessages = parseCosmosTranscript(got.stdout);
+        if (parsedMessages.length) {
+          text = parsedMessages
+            .map((message) => `${message.role}: ${message.text}`)
+            .join('\n\n');
+        }
+      }
+    } catch {
+      // Sync text (if any) remains the source of truth.
+    }
+  }
+
+  if (!text && result.code !== 0 && !saved) {
     return {
       text: '',
       detail: output.replace(/\s+/g, ' ').trim().slice(0, 500) || 'Could not sync that Cosmos chat.',
     };
   }
-  const filePath = saved ? newestFile(saved) : null;
-  let text = filePath ? extractConversation(filePath) : '';
-  // Machine-created sessions sometimes land as multiple files; scan siblings.
-  if (!text && saved && fs.existsSync(saved)) {
-    try {
-      const entries = fs
-        .readdirSync(saved)
-        .map((name) => path.join(saved, name))
-        .filter((candidate) => fs.statSync(candidate).isFile())
-        .sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs);
-      for (const candidate of entries.slice(0, 8)) {
-        text = extractConversation(candidate);
-        if (text) {
-          break;
-        }
-      }
-    } catch {
-      // Keep empty text if the sync folder cannot be scanned.
-    }
-  }
+
   return {
     text,
+    savedPath,
     detail: text
-      ? `Opened Cosmos chat ${options.agentId}.`
-      : `Synced Cosmos chat ${options.agentId}, but no conversation text was found${saved ? ` in ${saved}` : ''}.`,
+      ? `Imported Cosmos chat ${agentId.slice(0, 8)}…`
+      : `Bound Cosmos chat ${agentId.slice(0, 8)}…${saved ? ` (synced to ${saved})` : ''}, but no transcript text was found yet.`,
   };
 }
 

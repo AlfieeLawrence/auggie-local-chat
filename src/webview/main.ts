@@ -12,6 +12,7 @@ import markdown from 'highlight.js/lib/languages/markdown';
 import type {
   ActiveFileInfo,
   AgentChangeReview,
+  AgentDiffPreviewLine,
   AgentFileChange,
   AppMode,
   AuthStateView,
@@ -26,7 +27,9 @@ import type {
   ModelId,
   ModelOption,
   ModelRole,
+  IdeConnectionView,
   PermissionProfile,
+  SecretEntryView,
   ThinkingEffort,
   WebviewToExtensionMessage,
 } from '../types';
@@ -51,6 +54,23 @@ declare function acquireVsCodeApi(): {
 };
 
 const vscode = acquireVsCodeApi();
+
+type PersistedWebviewState = {
+  openLocalTabs?: Array<{ id: string; title: string }>;
+};
+
+function readPersistedState(): PersistedWebviewState {
+  const raw = vscode.getState();
+  return raw && typeof raw === 'object' ? (raw as PersistedWebviewState) : {};
+}
+
+function persistOpenTabs(): void {
+  const previous = readPersistedState();
+  vscode.setState({ ...previous, openLocalTabs: state.openLocalTabs });
+}
+
+const HISTORY_CLOCK_SVG =
+  '<svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><circle cx="8" cy="8" r="5.25" fill="none" stroke="currentColor" stroke-width="1.25"/><path d="M8 5v3.25L10 9.5" fill="none" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 
 marked.setOptions({
   gfm: true,
@@ -153,6 +173,8 @@ const state = {
   historySelectMode: false,
   selectedLocalIds: new Set<string>(),
   selectedCosmosIds: new Set<string>(),
+  /** Local chats open as Cursor-style tabs (switch via openSession). */
+  openLocalTabs: [] as Array<{ id: string; title: string }>,
   surfaceTransitioning: false,
   settingsModelOpen: false,
   autoSettings: { ...DEFAULT_AUTO_SETTINGS } as AutoSettings,
@@ -197,6 +219,10 @@ const state = {
     signedIn: false,
     message: 'Checking Auggie setup…',
   } as AuthStateView,
+  secrets: [] as SecretEntryView[],
+  ideConnections: [] as IdeConnectionView[],
+  /** Unveiled secret values keyed by `${id}:${field}` — cleared when hidden. */
+  revealedSecrets: {} as Record<string, string>,
 };
 
 const CONTROL_STATE_MESSAGES = new Set([
@@ -208,9 +234,18 @@ const CONTROL_STATE_MESSAGES = new Set([
   'cosmosUpdated',
   'mcpUpdated',
   'autoSettingsUpdated',
+  'secretsUpdated',
+  'secretRevealed',
 ]);
 
-const CONTROL_FORCE_REMOUNT = new Set(['initState', 'authUpdated', 'modelsUpdated', 'autoSettingsUpdated']);
+const CONTROL_FORCE_REMOUNT = new Set([
+  'initState',
+  'authUpdated',
+  'modelsUpdated',
+  'autoSettingsUpdated',
+  'secretsUpdated',
+  'secretRevealed',
+]);
 
 const app = document.getElementById('app')!;
 
@@ -370,40 +405,27 @@ function mount(): void {
 function mountChat(): void {
   app.innerHTML = '';
 
-  // Header
-  const header = el('div', 'header');
-  const identity = el('div', 'identity');
-  const brandMark = el('span', 'brand-mark');
-  const logo = document.createElement('img');
-  logo.src = app.dataset.logoUri ?? '';
-  logo.alt = 'Augment';
-  brandMark.appendChild(logo);
-  const identityText = el('div', 'identity-text');
-  identityText.append(el('span', 'product-name', 'Auggie'));
-  identity.append(brandMark, identityText);
+  const persisted = readPersistedState();
+  if (Array.isArray(persisted.openLocalTabs) && persisted.openLocalTabs.length) {
+    state.openLocalTabs = persisted.openLocalTabs
+      .filter((tab) => tab && typeof tab.id === 'string')
+      .map((tab) => ({ id: tab.id, title: tab.title || 'New chat' }))
+      .slice(0, 12);
+  }
 
+  // Header — Cursor-style: surface + tabs + compact actions
+  const header = el('div', 'header');
+  const topRow = el('div', 'header-top');
   const switcher = el('div', 'surface-switch');
   switcher.id = 'surface-switch';
 
-  const badge = el('button', 'workspace-badge');
-  badge.type = 'button';
-  badge.title = 'Workspace and MCP connections';
-  const dot = el('span', `dot${state.clientReady ? ' ready' : ''}${state.streaming ? ' busy' : ''}`);
-  const label = el('span', 'label', workspaceLabel());
-  const count = el(
-    'span',
-    'count',
-    state.extraWorkspaces.length ? `+${state.extraWorkspaces.length}` : '',
-  );
-  badge.append(dot, label, count);
-  badge.addEventListener('click', () => {
-    state.settingsOpen = true;
-    state.mcpOpen = !state.mcpOpen;
-    renderStatus();
-  });
-
   const actions = el('div', 'header-actions');
-  const historyBtn = iconButton('☰', 'Saved sessions', () => {
+  const newBtn = iconButton('＋', 'New chat', () => {
+    state.historyOpen = false;
+    renderHistoryMenu();
+    startNewLocalTab();
+  });
+  const historyBtn = iconButton('', 'Chat history', () => {
     state.historyOpen = !state.historyOpen;
     renderHistoryMenu();
     if (state.historyOpen && state.surface === 'cosmos') {
@@ -411,16 +433,13 @@ function mountChat(): void {
     }
   });
   historyBtn.id = 'history-button';
-  const tasksBtn = iconButton('◌', 'Background tasks', () => {
+  historyBtn.classList.add('history-clock');
+  historyBtn.innerHTML = HISTORY_CLOCK_SVG;
+  const tasksBtn = iconButton('···', 'Background tasks', () => {
     state.backgroundTaskMenuOpen = !state.backgroundTaskMenuOpen;
     renderBackgroundTasks();
   });
   tasksBtn.id = 'background-tasks-button';
-  const newBtn = iconButton('＋', 'New chat', () => {
-    clearFeed(true);
-    state.historyOpen = false;
-    post({ type: 'newChat' });
-  });
   const settingsBtn = iconButton('⚙', 'Chat settings', () => {
     state.settingsOpen = !state.settingsOpen;
     renderStatus();
@@ -429,12 +448,12 @@ function mountChat(): void {
     }
   });
   settingsBtn.id = 'settings-button';
+  actions.append(newBtn, historyBtn, tasksBtn, settingsBtn);
+  topRow.append(switcher, actions);
 
-  actions.append(historyBtn, tasksBtn, newBtn, settingsBtn);
-  header.append(identity, switcher, badge, actions);
-
-  const cosmosBar = el('div', 'cosmos-bar');
-  cosmosBar.id = 'cosmos-bar';
+  const tabRow = el('div', 'session-tabs');
+  tabRow.id = 'session-tabs';
+  header.append(topRow, tabRow);
 
   // Status strip
   const statusStrip = el('div', 'status-strip');
@@ -583,6 +602,32 @@ function mountChat(): void {
     renderControlsMenu();
   });
 
+  // Cosmos: sits where Local mode lives — left of the model picker inside the composer.
+  const privacyToggle = el('label', 'cosmos-private composer-private') as HTMLLabelElement;
+  privacyToggle.id = 'composer-private';
+  privacyToggle.hidden = true;
+  const privacyInput = document.createElement('input');
+  privacyInput.type = 'checkbox';
+  privacyInput.checked = state.cosmos.privateSession;
+  privacyInput.title = 'Prefer personal environments. Off includes shared team environments.';
+  privacyInput.setAttribute('aria-label', 'Private Cosmos session');
+  privacyInput.addEventListener('change', () => {
+    state.cosmos = { ...state.cosmos, privateSession: privacyInput.checked };
+    post({ type: 'setCosmosPrivate', enabled: privacyInput.checked });
+  });
+  privacyToggle.append(privacyInput, document.createTextNode('Private'));
+
+  const expertSelect = document.createElement('select');
+  expertSelect.id = 'expert-select';
+  expertSelect.className = 'expert-select';
+  expertSelect.title = 'Default Cosmos expert for new sessions';
+  expertSelect.setAttribute('aria-label', 'Cosmos expert');
+  expertSelect.hidden = true;
+  expertSelect.addEventListener('change', () => {
+    state.cosmos = { ...state.cosmos, expertId: expertSelect.value };
+    post({ type: 'setCosmosExpert', expertId: expertSelect.value });
+  });
+
   const sendBtn = el('button', 'send-btn', '↑') as HTMLButtonElement;
   sendBtn.id = 'send';
   sendBtn.type = 'button';
@@ -615,13 +660,22 @@ function mountChat(): void {
     post({ type: 'refreshUsage' });
   });
 
-  controls.append(modeButton, modelSelect, contextMeter, sendBtn);
+  const attachBtn = el('button', 'attach-btn', '＋') as HTMLButtonElement;
+  attachBtn.id = 'attach-btn';
+  attachBtn.type = 'button';
+  attachBtn.title = 'Attach a file';
+  attachBtn.setAttribute('aria-label', 'Attach a file');
+  attachBtn.addEventListener('click', () => post({ type: 'pickFile' }));
+
+  controls.append(modeButton, privacyToggle, modelSelect, contextMeter, attachBtn, sendBtn);
   const queue = el('div', 'queue');
   queue.id = 'queue';
+  inputShell.append(queue, textarea, controls);
   const cosmosTarget = el('div', 'cosmos-target');
   cosmosTarget.id = 'cosmos-target';
-  inputShell.append(queue, textarea, controls, cosmosTarget);
-  composer.append(chips, inputShell);
+  // Expert lives in the Cosmos meta row — keep the select in the DOM for sync.
+  cosmosTarget.appendChild(expertSelect);
+  composer.append(chips, cosmosTarget, inputShell);
 
   const controlsMenu = el('div', 'controls-popover');
   controlsMenu.id = 'controls-popover';
@@ -634,7 +688,7 @@ function mountChat(): void {
   const sessionMenu = el('div', 'session-menu');
   sessionMenu.id = 'session-menu';
 
-  app.append(header, cosmosBar, statusStrip, feed, composer, sessionMenu);
+  app.append(header, statusStrip, feed, composer, sessionMenu);
 
   renderStatus();
   renderChips();
@@ -644,6 +698,7 @@ function mountChat(): void {
   updateContextMeter();
   renderFeedGate();
   renderSurfaceChrome();
+  renderSessionTabs();
   document.addEventListener('keydown', (event) => {
     if (event.key === 'Escape') {
       closeSessionMenu();
@@ -780,35 +835,40 @@ function renderModelMenu(): void {
   }
   const models = availableModels();
   const showAuto = state.surface === 'local';
-  const signature = JSON.stringify([showAuto ? AUTO_MODEL_OPTIONS : [], models, state.model, state.surface]);
+  // Cosmos cannot show Auto — fall back to a concrete catalog model for the control.
+  let displayModel = state.model;
+  if (!showAuto && isAutoModelId(displayModel)) {
+    displayModel = models[0]?.id ?? '';
+  }
+  const signature = JSON.stringify([showAuto ? AUTO_MODEL_OPTIONS : [], models, displayModel, state.surface]);
   if (select.dataset.optionsSignature !== signature) {
     select.replaceChildren();
     if (showAuto) {
-      const autoGroup = document.createElement('optgroup');
-      autoGroup.label = 'Auto routing';
+      appendSelectGroupLabel(select, 'Auto routing');
       for (const model of AUTO_MODEL_OPTIONS) {
         const option = document.createElement('option');
         option.value = model.id;
         option.textContent = model.label;
         option.title = model.bestFor ?? model.label;
-        autoGroup.appendChild(option);
+        select.appendChild(option);
       }
-      select.appendChild(autoGroup);
     }
-    const fixedGroup = document.createElement('optgroup');
-    fixedGroup.label = 'Fixed models';
+    appendSelectGroupLabel(select, 'Fixed models');
     for (const model of models) {
       const option = document.createElement('option');
       option.value = model.id;
       option.textContent = model.label;
       option.title = modelOptionTitle(model);
-      fixedGroup.appendChild(option);
+      select.appendChild(option);
     }
-    select.appendChild(fixedGroup);
     select.dataset.optionsSignature = signature;
   }
-  select.value = state.model;
-  select.title = isAutoModelId(state.model)
+  if (displayModel && [...select.options].some((option) => option.value === displayModel)) {
+    select.value = displayModel;
+  } else if (select.options.length) {
+    select.selectedIndex = 0;
+  }
+  select.title = isAutoModelId(state.model) && showAuto
     ? 'Auto picks a model from your account catalog for each reply (Local only).'
     : 'Choose a model available to your account.';
 }
@@ -819,6 +879,180 @@ function iconButton(glyph: string, title: string, onClick: () => void): HTMLButt
   btn.title = title;
   btn.addEventListener('click', onClick);
   return btn;
+}
+
+function tabTitleFor(sessionId: string, fallback = 'New chat'): string {
+  const saved = state.sessions.find((session) => session.id === sessionId);
+  return (saved?.title || fallback).trim() || 'New chat';
+}
+
+function syncOpenTabTitles(): void {
+  let changed = false;
+  state.openLocalTabs = state.openLocalTabs.map((tab) => {
+    const title = tabTitleFor(tab.id, tab.title);
+    if (title !== tab.title) {
+      changed = true;
+      return { ...tab, title };
+    }
+    return tab;
+  });
+  if (changed) {
+    persistOpenTabs();
+  }
+}
+
+function ensureLocalTab(sessionId: string, title?: string): void {
+  const id = sessionId.trim();
+  if (!id || id === 'starting') {
+    return;
+  }
+  const existing = state.openLocalTabs.find((tab) => tab.id === id);
+  const nextTitle = title?.trim() || tabTitleFor(id);
+  if (existing) {
+    if (nextTitle && existing.title !== nextTitle) {
+      existing.title = nextTitle;
+      persistOpenTabs();
+    }
+    return;
+  }
+  state.openLocalTabs = [...state.openLocalTabs, { id, title: nextTitle }].slice(-12);
+  persistOpenTabs();
+}
+
+/** True when this id was never saved with a user message (blank New chat). */
+function isUnsavedBlankSession(sessionId: string): boolean {
+  const id = sessionId.trim();
+  if (!id || id === 'starting') {
+    return true;
+  }
+  return !state.sessions.some((session) => session.id === id);
+}
+
+function removeLocalTab(sessionId: string): void {
+  const id = sessionId.trim();
+  if (!id) {
+    return;
+  }
+  const next = state.openLocalTabs.filter((tab) => tab.id !== id);
+  if (next.length === state.openLocalTabs.length) {
+    return;
+  }
+  state.openLocalTabs = next;
+  persistOpenTabs();
+}
+
+/** Drop a blank New chat from the tab bar when leaving it for another session. */
+function dropBlankTabIfUnused(sessionId: string, keepId?: string): void {
+  const id = sessionId.trim();
+  if (!id || (keepId && id === keepId) || !isUnsavedBlankSession(id)) {
+    return;
+  }
+  removeLocalTab(id);
+  post({ type: 'discardEmptySession', sessionId: id });
+}
+
+function startNewLocalTab(): void {
+  if (state.surface !== 'local') {
+    requestSurfaceChange('local');
+  }
+  clearFeed(true);
+  post({ type: 'newChat' });
+}
+
+function activateLocalTab(sessionId: string, title?: string): void {
+  const id = sessionId.trim();
+  if (!id) {
+    return;
+  }
+  const leavingId = state.session.id;
+  if (leavingId && leavingId !== id) {
+    dropBlankTabIfUnused(leavingId, id);
+  }
+  ensureLocalTab(id, title);
+  if (state.surface !== 'local') {
+    requestSurfaceChange('local');
+  }
+  if (id === state.session.id) {
+    renderSessionTabs();
+    return;
+  }
+  // Switch the active tab immediately; host confirms via sessionUpdated / sessionHistory.
+  state.session = { ...state.session, id };
+  showSessionSwitching();
+  post({ type: 'openSession', sessionId: id });
+  renderSessionTabs();
+}
+
+function closeLocalTab(sessionId: string): void {
+  const id = sessionId.trim();
+  const index = state.openLocalTabs.findIndex((tab) => tab.id === id);
+  if (index < 0) {
+    return;
+  }
+  const wasActive = state.session.id === id;
+  state.openLocalTabs = state.openLocalTabs.filter((tab) => tab.id !== id);
+  persistOpenTabs();
+  // Blank chats are not worth keeping in history once the tab is gone.
+  post({ type: 'discardEmptySession', sessionId: id });
+  if (!wasActive) {
+    renderSessionTabs();
+    return;
+  }
+  const next = state.openLocalTabs[Math.max(0, index - 1)];
+  if (next) {
+    activateLocalTab(next.id);
+    return;
+  }
+  startNewLocalTab();
+  renderSessionTabs();
+}
+
+function renderSessionTabs(): void {
+  const row = document.getElementById('session-tabs');
+  if (!row) {
+    return;
+  }
+  row.innerHTML = '';
+  const show = state.surface === 'local';
+  row.hidden = !show;
+  row.classList.toggle('open', show);
+  if (!show) {
+    return;
+  }
+  if (state.session.id && state.session.id !== 'starting') {
+    ensureLocalTab(state.session.id);
+  }
+  // Never keep leftover blank New chat tabs once we've moved on.
+  state.openLocalTabs = state.openLocalTabs.filter(
+    (tab) => tab.id === state.session.id || !isUnsavedBlankSession(tab.id),
+  );
+  syncOpenTabTitles();
+  for (const tab of state.openLocalTabs) {
+    const button = el(
+      'button',
+      `session-tab${tab.id === state.session.id ? ' active' : ''}${
+        tab.id === state.session.id && state.streaming ? ' busy' : ''
+      }`,
+    ) as HTMLButtonElement;
+    button.type = 'button';
+    button.title = tab.title;
+    const mark = el('span', 'session-tab-mark', tab.id === state.session.id && state.streaming ? '✦' : '💬');
+    const label = el('span', 'session-tab-label', tab.title);
+    const close = el('button', 'session-tab-close', '×') as HTMLButtonElement;
+    close.type = 'button';
+    close.title = 'Close tab';
+    close.setAttribute('aria-label', `Close ${tab.title}`);
+    close.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeLocalTab(tab.id);
+    });
+    button.append(mark, label, close);
+    button.addEventListener('click', () => activateLocalTab(tab.id));
+    row.appendChild(button);
+  }
+  if (!state.openLocalTabs.length) {
+    row.appendChild(el('div', 'session-tabs-empty', 'No open chats'));
+  }
 }
 
 type PromptMenuAction = 'insert' | 'active' | 'file' | 'folder' | 'diff' | 'terminal' | 'session';
@@ -1071,12 +1305,12 @@ const PERMISSION_DETAILS: Record<
   manual: {
     label: 'Manual permissions',
     icon: '⌁',
-    description: 'Ask before reads, edits, terminal commands, and MCP tool calls',
+    description: 'Ask before reads, terminal, and MCP. Workspace file edits apply in place.',
   },
   assisted: {
     label: 'Assisted permissions',
     icon: '✧',
-    description: 'Ask before edits, terminal commands, and MCP tool calls',
+    description: 'Ask before terminal and MCP. Workspace file edits apply in place.',
     recommended: true,
   },
   allow_all: {
@@ -1086,10 +1320,43 @@ const PERMISSION_DETAILS: Record<
   },
 };
 
+function renderExpertSelect(): void {
+  const select = document.getElementById('expert-select') as HTMLSelectElement | null;
+  if (!select) {
+    return;
+  }
+  const onCosmos = state.surface === 'cosmos';
+  select.hidden = !onCosmos;
+  select.classList.toggle('meta-select', true);
+  if (!onCosmos) {
+    return;
+  }
+  const options = state.cosmos.experts.map((expert) => ({
+    id: expert.id,
+    label: expert.name,
+  }));
+  syncSelectOptions(
+    select,
+    options,
+    state.cosmos.expertId,
+    options.length ? 'Expert' : 'No experts',
+  );
+  select.title = 'Default Cosmos expert for new sessions';
+}
+
 function renderControlsMenu(): void {
   const menu = document.getElementById('controls-popover');
-  const modeButton = document.getElementById('mode-button');
+  const modeButton = document.getElementById('mode-button') as HTMLButtonElement | null;
   if (!menu || !modeButton) {
+    return;
+  }
+  const onCosmos = state.surface === 'cosmos';
+  modeButton.hidden = onCosmos;
+  if (onCosmos) {
+    state.controlsOpen = false;
+    modeButton.setAttribute('aria-expanded', 'false');
+    menu.classList.remove('open');
+    menu.innerHTML = '';
     return;
   }
   const mode = MODE_DETAILS[state.appMode];
@@ -1222,37 +1489,35 @@ function formatUsd(value: number | null | undefined): string {
   });
 }
 
-function appendCreditBreakdown(host: HTMLElement): void {
+function appendCreditBreakdown(host: HTMLElement, compact = false): void {
   const totalRow = el('div', 'settings-value-row credit-total-row');
   totalRow.append(
-    el('span', 'grow', 'Total tracked'),
+    el('span', 'grow muted', 'Total'),
     el('strong', undefined, formatCredits(state.usage.overallCredits, state.usage.overallUnit)),
   );
   host.appendChild(totalRow);
   if (state.usage.totalEstimatedUsd != null) {
     const costRow = el('div', 'settings-value-row');
     costRow.append(
-      el('span', 'grow', 'Estimated spend'),
+      el('span', 'grow muted', 'Estimated'),
       el('strong', undefined, formatUsd(state.usage.totalEstimatedUsd)),
     );
     host.appendChild(costRow);
   }
   const thisChat = el('div', 'settings-value-row');
   thisChat.append(
-    el('span', 'grow', 'This chat'),
+    el('span', 'grow muted', 'This chat'),
     el('span', undefined, formatCredits(state.usage.sessionCredits, state.usage.sessionUnit)),
   );
   host.appendChild(thisChat);
 
   const models = state.usage.byModel ?? [];
   if (!models.length) {
-    host.appendChild(
-      el(
-        'div',
-        'cosmos-hint',
-        'Per-model totals appear after replies land. Set auggieChat.usdPerCredit to estimate USD spend.',
-      ),
-    );
+    if (!compact) {
+      host.appendChild(
+        el('div', 'settings-hint', 'Per-model totals appear after replies.'),
+      );
+    }
   } else {
     const list = el('div', 'credit-model-list');
     for (const model of models) {
@@ -1365,10 +1630,7 @@ function renderStatus(): void {
   }
 
   const panelHeader = el('div', 'settings-header');
-  panelHeader.append(
-    el('div', 'settings-title', 'Chat settings'),
-    el('div', 'settings-subtitle', 'Session and tool controls'),
-  );
+  panelHeader.appendChild(el('div', 'settings-title', 'Settings'));
   const close = el('button', 'icon-btn', '×') as HTMLButtonElement;
   close.type = 'button';
   close.title = 'Close settings';
@@ -1380,7 +1642,6 @@ function renderStatus(): void {
   strip.appendChild(panelHeader);
 
   const accountSection = el('section', 'settings-section');
-  accountSection.appendChild(el('div', 'settings-label', 'ACCOUNT'));
   const authRow = el('div', 'settings-value-row');
   authRow.append(
     el('span', `account-dot${state.auth.signedIn ? ' online' : ''}`),
@@ -1388,13 +1649,13 @@ function renderStatus(): void {
       'span',
       'grow truncate',
       state.auth.accountLabel ??
-        (state.auth.signedIn ? 'Augment connected' : 'Not signed in'),
+        (state.auth.signedIn ? 'Signed in' : 'Not signed in'),
     ),
   );
-  const signOut = el('button', 'quiet-btn', 'Sign out') as HTMLButtonElement;
-  signOut.type = 'button';
-  signOut.addEventListener('click', () => post({ type: 'signOut' }));
   if (state.auth.signedIn) {
+    const signOut = el('button', 'quiet-btn', 'Sign out') as HTMLButtonElement;
+    signOut.type = 'button';
+    signOut.addEventListener('click', () => post({ type: 'signOut' }));
     authRow.appendChild(signOut);
   }
   accountSection.appendChild(authRow);
@@ -1402,36 +1663,36 @@ function renderStatus(): void {
 
   const modelSection = el('section', 'settings-section two-column');
   const modelGroup = el('label', 'settings-field');
-  modelGroup.appendChild(el('span', 'settings-label', 'DEFAULT MODEL'));
+  modelGroup.appendChild(el('span', 'settings-label', 'Model'));
   const modelSelect = el('select', 'settings-select') as HTMLSelectElement;
-  const autoGroup = document.createElement('optgroup');
-  autoGroup.label = 'Auto routing';
+  appendSelectGroupLabel(modelSelect, 'Auto routing');
   for (const model of AUTO_MODEL_OPTIONS) {
     const option = el('option', undefined, model.label) as HTMLOptionElement;
     option.value = model.id;
     option.title = model.bestFor ?? model.label;
-    autoGroup.appendChild(option);
+    modelSelect.appendChild(option);
   }
-  modelSelect.appendChild(autoGroup);
-  const fixedGroup = document.createElement('optgroup');
-  fixedGroup.label = 'Fixed models';
+  appendSelectGroupLabel(modelSelect, 'Fixed models');
   for (const model of availableModels()) {
     const option = el('option', undefined, model.label) as HTMLOptionElement;
     option.value = model.id;
     option.title = modelOptionTitle(model);
-    fixedGroup.appendChild(option);
+    modelSelect.appendChild(option);
   }
-  modelSelect.appendChild(fixedGroup);
   modelSelect.value = state.model;
   modelSelect.addEventListener('change', () =>
     post({ type: 'setModel', model: modelSelect.value }),
   );
   modelGroup.appendChild(modelSelect);
   const effortGroup = el('label', 'settings-field');
-  effortGroup.appendChild(el('span', 'settings-label', 'DEFAULT THINKING'));
+  effortGroup.appendChild(el('span', 'settings-label', 'Thinking'));
   const effort = el('select', 'settings-select') as HTMLSelectElement;
   for (const value of ['low', 'medium', 'high'] as const) {
-    const option = el('option', undefined, value[0].toUpperCase() + value.slice(1)) as HTMLOptionElement;
+    const option = el(
+      'option',
+      undefined,
+      value[0].toUpperCase() + value.slice(1),
+    ) as HTMLOptionElement;
     option.value = value;
     effort.appendChild(option);
   }
@@ -1441,47 +1702,38 @@ function renderStatus(): void {
   );
   effortGroup.appendChild(effort);
   modelSection.append(modelGroup, effortGroup);
-  const modelCatalog = el('details', 'model-catalog');
-  const modelCatalogSummary = el(
-    'summary',
-    undefined,
-    `Available models · ${state.models.filter((model) => !/prism/i.test(`${model.id} ${model.label}`)).length}`,
+  const visibleModels = state.models.filter(
+    (model) => !/prism/i.test(`${model.id} ${model.label}`),
   );
-  modelCatalog.appendChild(modelCatalogSummary);
+  const modelCatalog = el('details', 'model-catalog');
+  modelCatalog.appendChild(el('summary', undefined, `${visibleModels.length} models`));
   const modelCatalogList = el('div', 'model-catalog-list');
-  for (const model of state.models.filter((item) => !/prism/i.test(`${item.id} ${item.label}`))) {
+  for (const model of visibleModels) {
     const row = el('div', 'model-catalog-row');
     row.append(
       el('strong', 'model-catalog-name', model.label),
-      el('span', 'model-catalog-provider', `${model.provider ?? 'Provider not listed'} · ${model.costTier ?? 'cost profile unavailable'} relative cost`),
-      el('span', 'model-catalog-best-for', model.bestFor ?? 'Model guidance is not available.'),
+      el(
+        'span',
+        'model-catalog-provider',
+        model.provider ?? 'Provider not listed',
+      ),
     );
-    if (model.inputPricePerMillion !== undefined && model.outputPricePerMillion !== undefined) {
-      row.appendChild(el('span', 'model-catalog-pricing', `$${model.inputPricePerMillion}/M input · $${model.outputPricePerMillion}/M output`));
-    }
     modelCatalogList.appendChild(row);
   }
   if (!modelCatalogList.childElementCount) {
-    modelCatalogList.appendChild(el('span', 'model-catalog-best-for', 'Sign in and refresh the model list to see models allowed for your account.'));
+    modelCatalogList.appendChild(
+      el('span', 'settings-hint', 'Sign in to load account models.'),
+    );
   }
   modelCatalog.appendChild(modelCatalogList);
-  modelCatalog.appendChild(el('div', 'model-catalog-note', 'Availability and any supplied capability or price data come from your Augment account. When the account omits a profile, Auto uses a conservative built-in family profile; unprofiled models remain selectable but are not preferred for automatic routing. Reported per-reply usage is measured from your Auggie session.'));
   modelSection.appendChild(modelCatalog);
   strip.appendChild(modelSection);
 
   const sessionSection = el('section', 'settings-section');
-  sessionSection.appendChild(el('div', 'settings-label', 'SESSION'));
+  sessionSection.appendChild(el('div', 'settings-label', 'Context'));
   const usageRow = el('div', 'settings-value-row');
-  const sourceLabel =
-    state.contextUsage.source === 'estimated'
-      ? 'estimated'
-      : state.contextUsage.source === 'cosmos'
-        ? 'Cosmos'
-        : state.contextUsage.source === 'acp'
-          ? 'live'
-          : 'context';
   usageRow.append(
-    el('span', 'grow', `Context · ${state.contextUsage.percent.toFixed(1)}% (${sourceLabel})`),
+    el('span', 'grow', `${Math.round(state.contextUsage.percent)}%`),
     el(
       'span',
       'muted',
@@ -1489,79 +1741,60 @@ function renderStatus(): void {
     ),
   );
   sessionSection.append(usageRow, makeProgressBar(state.contextUsage.percent));
-  const sessionPath = el(
-    'div',
-    'session-path',
-    state.contextUsage.checkpointed
-      ? `Continuity checkpoint saved · ${state.session.id}`
-      : `Session · ${state.session.id}`,
-  );
-  sessionPath.title = state.session.storagePath;
-  sessionSection.appendChild(sessionPath);
   strip.appendChild(sessionSection);
 
   const creditSection = el('section', 'settings-section');
-  creditSection.appendChild(el('div', 'settings-label', 'CREDITS'));
-  appendCreditBreakdown(creditSection);
-  const refreshCredits = el('button', 'text-button', 'Refresh usage');
+  creditSection.appendChild(el('div', 'settings-label', 'Usage'));
+  appendCreditBreakdown(creditSection, true);
+  const refreshCredits = el('button', 'quiet-btn', 'Refresh') as HTMLButtonElement;
   refreshCredits.type = 'button';
   refreshCredits.addEventListener('click', () => post({ type: 'refreshUsage' }));
   creditSection.appendChild(refreshCredits);
   strip.appendChild(creditSection);
 
-  const integrations = el('section', 'settings-section');
-  integrations.appendChild(el('div', 'settings-label', 'INTEGRATIONS'));
-  const integrationRow = el('div', 'settings-value-row wrap');
-  const refresh = el('button', 'secondary-btn', `Refresh MCP (${state.mcpServers.length})`) as HTMLButtonElement;
-  refresh.type = 'button';
-  refresh.addEventListener('click', () => post({ type: 'refreshMcp' }));
-  const connectors = el('button', 'secondary-btn', 'Team connectors') as HTMLButtonElement;
-  connectors.type = 'button';
-  connectors.addEventListener('click', () => post({ type: 'openCosmosConnectors' }));
-  const cosmos = el('button', 'secondary-btn', 'Open Cosmos') as HTMLButtonElement;
-  cosmos.type = 'button';
-  cosmos.addEventListener('click', () => post({ type: 'openCosmos' }));
-  integrationRow.append(refresh, connectors, cosmos);
-  integrations.appendChild(integrationRow);
-  strip.appendChild(integrations);
-
-  const advanced = el('section', 'settings-section');
-  advanced.appendChild(el('div', 'settings-label', 'ADVANCED'));
-  const toggles = el('div', 'settings-value-row wrap');
-  toggles.append(
-    makeToggle('MCP tool search', state.enableToolSearch, (enabled) =>
-      post({ type: 'setEnableToolSearch', enabled }),
-    ),
+  const more = el('section', 'settings-section');
+  more.appendChild(el('div', 'settings-label', 'More'));
+  const links = el('div', 'settings-links');
+  const link = (label: string, onClick: () => void) => {
+    const button = el('button', 'settings-link', label) as HTMLButtonElement;
+    button.type = 'button';
+    button.addEventListener('click', onClick);
+    links.appendChild(button);
+  };
+  link(`MCP · ${state.mcpServers.length}`, () => {
+    state.mcpOpen = !state.mcpOpen;
+    renderStatus();
+    post({ type: 'refreshMcp' });
+  });
+  link('Connectors', () => post({ type: 'openCosmosConnectors' }));
+  link('Cosmos', () => post({ type: 'openCosmos' }));
+  link('VS Code settings', () => post({ type: 'openSettings' }));
+  link('Restart', () => post({ type: 'restartClient' }));
+  more.appendChild(links);
+  const toolSearch = makeToggle('MCP tool search', state.enableToolSearch, (enabled) =>
+    post({ type: 'setEnableToolSearch', enabled }),
   );
-  const extensionSettings = el('button', 'secondary-btn', 'VS Code settings') as HTMLButtonElement;
-  extensionSettings.type = 'button';
-  extensionSettings.addEventListener('click', () => post({ type: 'openSettings' }));
-  const restart = el('button', 'secondary-btn', 'Restart client') as HTMLButtonElement;
-  restart.type = 'button';
-  restart.addEventListener('click', () => post({ type: 'restartClient' }));
-  toggles.append(extensionSettings, restart);
-  advanced.appendChild(toggles);
-  strip.appendChild(advanced);
+  toolSearch.classList.add('settings-toggle');
+  more.appendChild(toolSearch);
+  strip.appendChild(more);
 
-  const mcp = el('div', `mcp-panel${state.mcpOpen ? ' open' : ''}`);
-  mcp.id = 'mcp-panel';
-  if (!state.mcpServers.length) {
-    const empty = el(
-      'div',
-      'mcp-empty',
-      'No local MCP servers in ~/.augment/settings.json yet. Team-shared connectors live in Cosmos → Settings → Connectors.',
-    );
-    mcp.appendChild(empty);
-  } else {
-    for (const s of state.mcpServers) {
-      const item = el('div', 'mcp-item');
-      item.appendChild(el('div', 'mcp-name', s.name));
-      item.appendChild(el('div', 'mcp-source', `${s.source} · ${s.transport}`));
-      item.appendChild(el('div', 'mcp-meta', s.detail));
-      mcp.appendChild(item);
+  if (state.mcpOpen) {
+    const mcp = el('div', 'mcp-panel open');
+    mcp.id = 'mcp-panel';
+    if (!state.mcpServers.length) {
+      mcp.appendChild(
+        el('div', 'mcp-empty', 'No local MCP servers configured yet.'),
+      );
+    } else {
+      for (const s of state.mcpServers) {
+        const item = el('div', 'mcp-item');
+        item.appendChild(el('div', 'mcp-name', s.name));
+        item.appendChild(el('div', 'mcp-source', `${s.source} · ${s.transport}`));
+        mcp.appendChild(item);
+      }
     }
+    strip.appendChild(mcp);
   }
-  strip.appendChild(mcp);
 }
 
 function renderMcpPanel(): void {
@@ -1623,14 +1856,8 @@ function renderChips(): void {
     chips.appendChild(chip);
   }
 
-  const addFile = el('button', 'chip-add', '+ File') as HTMLButtonElement;
-  addFile.type = 'button';
-  addFile.addEventListener('click', () => post({ type: 'pickFile' }));
-
-  const addFolder = el('button', 'chip-add', '+ Folder') as HTMLButtonElement;
-  addFolder.type = 'button';
-  addFolder.addEventListener('click', () => post({ type: 'pickExternalFolder' }));
-  chips.append(addFile, addFolder);
+  // Attach lives on the composer toolbar; only show this row when there is context.
+  chips.hidden = chips.childElementCount === 0;
 }
 
 function setCosmosComposerVisible(visible: boolean): void {
@@ -1777,21 +2004,18 @@ function renderFeedGate(): void {
   }
   const empty = el('div', 'empty-state');
   empty.id = 'empty-state';
-  const heroLogo = document.createElement('img');
-  heroLogo.className = 'hero-mark';
-  heroLogo.src = app.dataset.logoUri ?? '';
-  heroLogo.alt = 'Augment';
-  empty.appendChild(heroLogo);
   const onCosmos = state.surface === 'cosmos';
-  empty.appendChild(el('div', 'eyebrow', onCosmos ? 'AUGMENT · COSMOS' : 'AUGMENT · LOCAL'));
-  empty.appendChild(el('h2', undefined, onCosmos ? 'Cosmos chat' : `Ready in ${workspaceLabel()}`));
+  empty.appendChild(el('div', 'eyebrow', onCosmos ? 'COSMOS' : 'LOCAL'));
+  empty.appendChild(
+    el('h2', undefined, onCosmos ? 'Start a cloud session' : `Ready in ${workspaceLabel()}`),
+  );
   empty.appendChild(
     el(
       'p',
       undefined,
       onCosmos
-        ? 'One cloud session per chat, filed in the location you select. Uses your `auggie login` — Auto stays on Local. Attachments upload into the Cosmos workspace like the website.'
-        : 'Explore, understand, and change your code with an agent that knows your workspace.',
+        ? 'One session per chat. Pick expert, environment, and location below.'
+        : 'Ask anything about this workspace.',
     ),
   );
   const actions = el('div', 'empty-actions');
@@ -1806,9 +2030,8 @@ function renderFeedGate(): void {
         ['Help me build', 'Help me plan and implement the next useful improvement in this project.'],
       ];
   for (const [label, prompt] of suggestions) {
-    const suggestion = el('button', 'suggestion-card') as HTMLButtonElement;
+    const suggestion = el('button', 'suggestion-link', label) as HTMLButtonElement;
     suggestion.type = 'button';
-    suggestion.append(el('span', 'suggestion-icon', '↗'), document.createTextNode(label));
     suggestion.addEventListener('click', () => {
       const input = document.getElementById('prompt') as HTMLTextAreaElement | null;
       if (input) {
@@ -1826,25 +2049,14 @@ function setComposerEnabled(enabled: boolean): void {
   const prompt = document.getElementById('prompt') as HTMLTextAreaElement | null;
   const send = document.getElementById('send') as HTMLButtonElement | null;
   const composer = document.querySelector('.composer');
-  const pendingReview = state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'));
-  const available = enabled && !pendingReview;
   if (prompt) {
-    prompt.disabled = !available;
-    prompt.placeholder = pendingReview
-      ? 'Keep or undo the staged file changes above to continue…'
-      : 'Ask Auggie anything…';
+    prompt.disabled = !enabled;
   }
   if (send) {
-    // Keep Stop clickable while streaming, even if a review is pending.
-    send.disabled = state.streaming ? false : !available;
-    send.title = state.streaming
-      ? 'Stop response'
-      : pendingReview
-        ? 'Review the staged file changes to continue'
-        : 'Send message (Enter)';
+    send.disabled = state.streaming ? false : !enabled;
+    send.title = state.streaming ? 'Stop response' : 'Send message (Enter)';
   }
-  // Don't blanket-disable the composer while streaming — Stop must remain clickable.
-  composer?.classList.toggle('disabled', !available && !state.streaming);
+  composer?.classList.toggle('disabled', !enabled && !state.streaming);
 }
 
 function clearFeed(showEmpty: boolean): void {
@@ -1879,6 +2091,7 @@ function setStreaming(streaming: boolean): void {
     badgeDot.classList.toggle('busy', streaming);
     badgeDot.classList.toggle('ready', state.clientReady && !streaming);
   }
+  renderSessionTabs();
   renderQueue();
 }
 
@@ -1922,11 +2135,7 @@ function renderQueue(): void {
   }
   host.innerHTML = '';
   const draft = (document.getElementById('prompt') as HTMLTextAreaElement | null)?.value.trim() ?? '';
-  const pendingReviewCount = state.agentChanges.reduce(
-    (count, review) => count + review.files.filter((file) => file.status === 'pending').length,
-    0,
-  );
-  const visible = state.streaming || state.queue.length > 0 || Boolean(state.interruptPrompt) || pendingReviewCount > 0;
+  const visible = state.streaming || state.queue.length > 0 || Boolean(state.interruptPrompt);
   host.classList.toggle('open', visible);
   if (!visible) {
     return;
@@ -1936,11 +2145,6 @@ function renderQueue(): void {
   } else if (state.streaming) {
     host.appendChild(
       el('div', 'queue-hint', 'Enter queues the message. Send now stops the current reply and sends it.'),
-    );
-  }
-  if (pendingReviewCount > 0) {
-    host.appendChild(
-      el('div', 'queue-hint', `Review ${pendingReviewCount} staged file change${pendingReviewCount === 1 ? '' : 's'} above to continue.`),
     );
   }
   for (const item of state.queue) {
@@ -1986,7 +2190,7 @@ function renderQueue(): void {
 }
 
 function drainQueue(): void {
-  if (state.streaming || state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
+  if (state.streaming) {
     renderQueue();
     return;
   }
@@ -2011,10 +2215,6 @@ async function submit(): Promise<void> {
   }
   if (state.auth.phase !== 'ok') {
     renderFeedGate();
-    return;
-  }
-  if (state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
-    renderQueue();
     return;
   }
   textarea.value = '';
@@ -2191,84 +2391,195 @@ function appendEscalationConfirm(msg: Extract<ExtensionToWebviewMessage, { type:
   scrollFeed();
 }
 
-function renderChangeReview(review: AgentChangeReview): void {
+function fileTypeGlyph(fileName: string): string {
+  const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.') + 1).toLowerCase() : '';
+  if (ext === 'ts' || ext === 'tsx') {
+    return 'TS';
+  }
+  if (ext === 'js' || ext === 'jsx' || ext === 'mjs' || ext === 'cjs') {
+    return 'JS';
+  }
+  if (ext === 'json' || ext === 'jsonc') {
+    return '{}';
+  }
+  if (ext === 'css' || ext === 'scss' || ext === 'less') {
+    return '#';
+  }
+  if (ext === 'md' || ext === 'mdx') {
+    return '↓';
+  }
+  if (ext === 'py') {
+    return 'PY';
+  }
+  if (ext === 'html' || ext === 'htm') {
+    return '<>';
+  }
+  return '·';
+}
+
+function appendDiffPreviewLines(host: HTMLElement, lines: AgentDiffPreviewLine[]): void {
+  const body = el('div', 'change-preview-body');
+  for (const line of lines) {
+    const row = el('div', `change-preview-line ${line.kind}`);
+    const gutter = el(
+      'span',
+      'change-preview-gutter',
+      line.kind === 'added' ? '+' : line.kind === 'removed' ? '−' : ' ',
+    );
+    const number = el(
+      'span',
+      'change-preview-lineno',
+      typeof line.line === 'number' ? String(line.line) : '',
+    );
+    const code = el('code', 'change-preview-code', line.text || ' ');
+    row.append(gutter, number, code);
+    body.appendChild(row);
+  }
+  host.appendChild(body);
+}
+
+function renderChangePreviewStack(review: AgentChangeReview): void {
   if (app.dataset.surface !== 'chat') {
     return;
   }
   const turn = getOrCreateTurn(review.turnId);
   turn.changeReviews.set(review.id, review);
-  let card = turn.root.querySelector<HTMLDivElement>(`[data-review-id="${review.id}"]`);
-  if (!card) {
-    card = el('div', 'change-review') as HTMLDivElement;
-    card.dataset.reviewId = review.id;
-    turn.root.appendChild(card);
-  }
-  card.replaceChildren();
-  const pending = review.files.filter((file) => file.status === 'pending');
-  const notUndone = review.files.some((file) => file.status !== 'reverted');
-  const header = el('div', 'change-review-header');
-  const heading = el('strong', 'change-review-title', `Review changes · ${review.files.length}`);
-  const actions = el('div', 'change-review-actions');
-  if (pending.length) {
-    const keepAll = el('button', 'change-action secondary', 'Keep all') as HTMLButtonElement;
-    keepAll.type = 'button';
-    keepAll.addEventListener('click', () => {
-      for (const file of pending) {
-        post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
-      }
-    });
-    actions.appendChild(keepAll);
-  }
-  if (notUndone) {
-    const undoTurn = el('button', 'change-action subtle', 'Undo turn') as HTMLButtonElement;
-    undoTurn.type = 'button';
-    undoTurn.title = 'Restore all files to how they were before this turn';
-    undoTurn.addEventListener('click', () => post({ type: 'undoAgentTurn', reviewId: review.id }));
-    actions.appendChild(undoTurn);
-  }
-  header.append(heading, actions);
-  card.append(header);
-  card.appendChild(
-    el(
-      'p',
-      'change-review-note',
-      pending.length
-        ? 'These edits are staged for review. Open a diff, then keep or undo each file.'
-        : notUndone
-          ? 'These edits are kept in your workspace.'
-          : 'This turn has been restored to its original files.',
-    ),
-  );
 
-  const list = el('div', 'change-file-list');
-  for (const file of review.files) {
-    const row = el('div', `change-file${file.status === 'reverted' ? ' reverted' : ''}`);
-    const details = el('div', 'change-file-details');
-    const name = el('strong', 'change-file-name', file.label);
-    name.title = file.path;
-    const relative = state.workspaceRoot && file.path.toLowerCase().startsWith(state.workspaceRoot.toLowerCase())
-      ? file.path.slice(state.workspaceRoot.length).replace(/^[\\/]+/, '')
-      : file.path;
-    details.append(name, el('small', 'change-file-path', `${file.kind} · ${relative}`));
-    const buttons = el('div', 'change-file-actions');
-    const diff = el('button', 'change-action secondary', 'Review') as HTMLButtonElement;
-    diff.type = 'button';
-    diff.title = 'Open a side-by-side diff';
-    diff.addEventListener('click', () => post({ type: 'reviewAgentFile', reviewId: review.id, fileId: file.id }));
-    const keep = el('button', 'change-action primary', file.status === 'kept' ? 'Kept' : 'Keep') as HTMLButtonElement;
-    keep.type = 'button';
-    keep.disabled = file.status !== 'pending';
-    keep.addEventListener('click', () => post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id }));
-    const undo = el('button', 'change-action subtle', file.status === 'reverted' ? 'Undone' : 'Undo') as HTMLButtonElement;
-    undo.type = 'button';
-    undo.disabled = file.status === 'reverted';
-    undo.addEventListener('click', () => post({ type: 'undoAgentFile', reviewId: review.id, fileId: file.id }));
-    buttons.append(diff, keep, undo);
-    row.append(details, buttons);
-    list.appendChild(row);
+  // Drop the streaming progress stack once the final review arrives.
+  if (!review.provisional) {
+    turn.root.querySelector(`[data-review-id="${review.turnId}-progress"]`)?.remove();
+    turn.changeReviews.delete(`${review.turnId}-progress`);
   }
-  card.appendChild(list);
+
+  let stack = turn.root.querySelector<HTMLDivElement>(`[data-review-id="${review.id}"]`);
+  if (!stack) {
+    stack = el('div', `change-preview-stack${review.provisional ? ' provisional' : ''}`) as HTMLDivElement;
+    stack.dataset.reviewId = review.id;
+    stack.dataset.turnId = review.turnId;
+    if (turn.markdownEl) {
+      turn.root.insertBefore(stack, turn.markdownEl);
+    } else {
+      turn.root.appendChild(stack);
+    }
+  } else {
+    stack.classList.toggle('provisional', Boolean(review.provisional));
+  }
+  stack.replaceChildren();
+
+  const pending = review.files.filter((file) => file.status === 'pending');
+  const active = review.files.filter((file) => file.status !== 'reverted');
+
+  if (!review.provisional) {
+    const summary = el('div', 'change-preview-summary');
+    const title = el(
+      'strong',
+      undefined,
+      `${review.files.length} file${review.files.length === 1 ? '' : 's'} changed`,
+    );
+    const actions = el('div', 'change-review-actions');
+    if (active.length) {
+      const undoAll = el('button', 'change-text-btn', 'Undo All') as HTMLButtonElement;
+      undoAll.type = 'button';
+      undoAll.title = 'Roll back every file from this turn (works after Keep too)';
+      undoAll.addEventListener('click', (event) => {
+        event.stopPropagation();
+        post({ type: 'undoAgentTurn', reviewId: review.id });
+      });
+      actions.appendChild(undoAll);
+    }
+    if (pending.length) {
+      const keepAll = el('button', 'change-keep-btn', 'Keep') as HTMLButtonElement;
+      keepAll.type = 'button';
+      keepAll.title = 'Confirm these changes. You can still Undo later.';
+      keepAll.addEventListener('click', (event) => {
+        event.stopPropagation();
+        for (const file of pending) {
+          post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
+        }
+      });
+      actions.appendChild(keepAll);
+    } else if (active.length) {
+      actions.appendChild(el('span', 'change-kept-label', 'Kept'));
+    }
+    summary.append(title, actions);
+    stack.appendChild(summary);
+  } else {
+    stack.appendChild(
+      el(
+        'div',
+        'change-preview-live',
+        `Updating ${review.files.length} file${review.files.length === 1 ? '' : 's'}…`,
+      ),
+    );
+  }
+
+  for (const file of review.files) {
+    const card = el(
+      'div',
+      `change-preview-card${file.status === 'reverted' ? ' reverted' : ''}`,
+    );
+    const header = el('button', 'change-preview-header') as HTMLButtonElement;
+    header.type = 'button';
+    header.title = review.provisional ? file.path : 'Open diff';
+    header.addEventListener('click', () => {
+      if (review.provisional) {
+        post({ type: 'openFile', path: file.path });
+        return;
+      }
+      post({ type: 'reviewAgentFile', reviewId: review.id, fileId: file.id });
+    });
+    const icon = el('span', 'change-file-icon', fileTypeGlyph(file.label));
+    const name = el('span', 'change-file-name', file.label);
+    name.title = file.path;
+    const stats = el('span', 'change-file-stats');
+    if (file.status === 'reverted') {
+      stats.appendChild(el('span', 'change-undone', 'Undone'));
+    } else {
+      if (typeof file.additions === 'number' && file.additions > 0) {
+        stats.appendChild(el('span', 'change-add', `+${file.additions}`));
+      }
+      if (typeof file.deletions === 'number' && file.deletions > 0) {
+        stats.appendChild(el('span', 'change-del', `-${file.deletions}`));
+      }
+      if (!stats.childNodes.length) {
+        stats.appendChild(el('span', 'change-kind', file.kind));
+      }
+    }
+    header.append(icon, name, stats);
+
+    if (!review.provisional && file.status !== 'reverted') {
+      const rowActions = el('span', 'change-file-actions open');
+      if (file.status === 'pending') {
+        const keep = el('button', 'change-text-btn', 'Keep') as HTMLButtonElement;
+        keep.type = 'button';
+        keep.addEventListener('click', (event) => {
+          event.stopPropagation();
+          post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
+        });
+        rowActions.appendChild(keep);
+      }
+      const undo = el('button', 'change-text-btn', 'Undo') as HTMLButtonElement;
+      undo.type = 'button';
+      undo.title = 'Roll this file back to before the turn';
+      undo.addEventListener('click', (event) => {
+        event.stopPropagation();
+        post({ type: 'undoAgentFile', reviewId: review.id, fileId: file.id });
+      });
+      rowActions.appendChild(undo);
+      header.appendChild(rowActions);
+    }
+
+    card.appendChild(header);
+    if (file.previewLines?.length && file.status !== 'reverted') {
+      appendDiffPreviewLines(card, file.previewLines);
+    }
+    stack.appendChild(card);
+  }
   scrollFeed();
+}
+
+function renderChangeReview(review: AgentChangeReview): void {
+  renderChangePreviewStack(review);
 }
 
 function ensureTaskList(turn: TurnState): HTMLDetailsElement {
@@ -2361,6 +2672,11 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.agentChanges = msg.agentChanges ?? [];
       state.backgroundTasks = msg.backgroundTasks ?? [];
       state.autoSettings = msg.autoSettings ?? { ...DEFAULT_AUTO_SETTINGS };
+      state.secrets = msg.secrets ?? [];
+      state.ideConnections = msg.ideConnections ?? [];
+      if (state.surface === 'local' && msg.session?.id) {
+        ensureLocalTab(msg.session.id);
+      }
       syncControlsFromState();
       renderStatus();
       renderChips();
@@ -2369,6 +2685,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       renderControlsMenu();
       updateContextMeter();
       renderHistoryMenu();
+      renderSessionTabs();
       renderBackgroundTasks();
       if (state.auth.phase === 'ok') {
         for (const review of state.agentChanges) {
@@ -2417,6 +2734,15 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'sessionsUpdated':
       state.sessions = msg.sessions;
+      // Drop tabs whose sessions were deleted (keep the live session even if list lags).
+      state.openLocalTabs = state.openLocalTabs.filter(
+        (tab) =>
+          tab.id === state.session.id ||
+          msg.sessions.some((session) => session.id === tab.id),
+      );
+      syncOpenTabTitles();
+      persistOpenTabs();
+      renderSessionTabs();
       // Avoid remounting the history chrome mid multi-select (focus/scroll loss).
       if (state.historyOpen && !state.historySelectMode) {
         renderHistoryMenu();
@@ -2424,10 +2750,10 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       break;
 
     case 'sessionHistory':
-      showSessionHistory(msg.messages);
-      for (const review of state.agentChanges) {
-        renderChangeReview(review);
+      if (msg.sessionId && msg.sessionId !== state.session.id) {
+        break;
       }
+      showSessionHistory(msg.messages);
       break;
 
     case 'cosmosUpdated':
@@ -2481,6 +2807,10 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'sessionUpdated':
       state.session = msg.session;
+      if (state.surface === 'local') {
+        ensureLocalTab(msg.session.id);
+        renderSessionTabs();
+      }
       // Keep last known context meter; host will push contextUsage when available.
       updateContextMeter();
       break;
@@ -2582,11 +2912,15 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     case 'agentChangesReady':
       state.agentChanges = [
         msg.review,
-        ...state.agentChanges.filter((review) => review.id !== msg.review.id),
+        ...state.agentChanges.filter((review) => review.id !== msg.review.id && !review.provisional),
       ].slice(0, 12);
       renderChangeReview(msg.review);
       setComposerEnabled(state.auth.phase === 'ok');
       renderQueue();
+      break;
+
+    case 'agentChangeProgress':
+      renderChangePreviewStack(msg.review);
       break;
 
     case 'agentChangeStatus': {
@@ -2682,61 +3016,286 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       const card = el('div', 'permission-card');
       card.setAttribute('role', 'group');
       card.setAttribute('aria-label', `${msg.title} approval request`);
-      card.append(
-        el('div', 'permission-icon', '!'),
-        el('div', 'permission-copy'),
-      );
+      card.append(el('div', 'permission-icon', '!'), el('div', 'permission-copy'));
       const copy = card.querySelector('.permission-copy')!;
-      copy.append(
-        el('strong', undefined, msg.title),
-        el('pre', 'permission-detail', msg.detail),
-      );
-      const hasAlwaysAllow = msg.options.some((option) => option.kind === 'allow_always');
-      copy.appendChild(
-        el(
-          'div',
-          'permission-note',
-          hasAlwaysAllow
-            ? 'Choose once, or use the always option for similar requests.'
-            : 'This request will wait here until you approve or reject it.',
-        ),
-      );
-      const buttons = el('div', 'permission-actions');
-      const sorted = [...msg.options].sort((a, b) => {
-        const order = ['allow_once', 'allow_always', 'reject_once', 'reject_always'];
-        return order.indexOf(a.kind) - order.indexOf(b.kind);
-      });
-      for (const option of sorted) {
-        const button = el(
-          'button',
-          option.kind === 'allow_once' ? 'primary-btn small' : 'secondary-btn small',
-          option.name,
-        ) as HTMLButtonElement;
-        button.type = 'button';
-        button.setAttribute('aria-label', `${option.name}. ${option.kind.replace(/_/g, ' ')}`);
-        button.title = option.kind === 'allow_always'
-          ? 'Always allow similar requests when Auggie offers this option.'
-          : option.kind === 'reject_always'
-            ? 'Always reject similar requests when Auggie offers this option.'
-            : option.kind === 'allow_once'
-              ? 'Approve this request once.'
-              : 'Reject this request once.';
-        button.addEventListener('click', () => {
-          post({
-            type: 'permissionResponse',
-            requestId: msg.requestId,
-            optionId: option.optionId,
-            approved: option.kind.startsWith('allow'),
-          });
-          card.remove();
+      copy.append(el('strong', undefined, msg.title), el('pre', 'permission-detail', msg.detail));
+      const allowOnce = msg.options.find((option) => option.kind === 'allow_once');
+      const allowAlways = msg.options.find((option) => option.kind === 'allow_always');
+      const rejectOnce = msg.options.find((option) => option.kind === 'reject_once');
+      const rejectAlways = msg.options.find((option) => option.kind === 'reject_always');
+      const allowOption = allowOnce ?? allowAlways;
+      const rejectOption = rejectOnce ?? rejectAlways;
+
+      const respond = (approved: boolean, scope: 'once' | 'session' | 'workspace', optionId?: string) => {
+        post({
+          type: 'permissionResponse',
+          requestId: msg.requestId,
+          optionId,
+          approved,
+          scope,
+          toolKey: msg.toolKey,
         });
-        buttons.appendChild(button);
+        card.remove();
+      };
+
+      const buttons = el('div', 'permission-actions');
+      if (allowOption) {
+        const approveGroup = el('div', 'approve-split');
+        const approve = el('button', 'primary-btn small', 'Approve') as HTMLButtonElement;
+        approve.type = 'button';
+        approve.title = 'Approve this request once';
+        approve.addEventListener('click', () => respond(true, 'once', allowOption.optionId));
+        const menuBtn = el('button', 'primary-btn small approve-caret', '▾') as HTMLButtonElement;
+        menuBtn.type = 'button';
+        menuBtn.title = 'Approve similar…';
+        menuBtn.setAttribute('aria-haspopup', 'menu');
+        menuBtn.setAttribute('aria-expanded', 'false');
+        const menu = el('div', 'approve-menu');
+        menu.hidden = true;
+        const scopes: Array<{ scope: 'once' | 'session' | 'workspace'; label: string }> = [
+          { scope: 'once', label: 'Approve once' },
+          { scope: 'session', label: 'Approve similar this session' },
+          { scope: 'workspace', label: 'Approve similar this workspace' },
+        ];
+        for (const item of scopes) {
+          const choice = el('button', 'approve-menu-item', item.label) as HTMLButtonElement;
+          choice.type = 'button';
+          choice.addEventListener('click', () => {
+            const optionId =
+              item.scope === 'once'
+                ? allowOption.optionId
+                : (allowAlways ?? allowOption).optionId;
+            respond(true, item.scope, optionId);
+          });
+          menu.appendChild(choice);
+        }
+        menuBtn.addEventListener('click', (event) => {
+          event.stopPropagation();
+          const open = menu.hidden;
+          menu.hidden = !open;
+          menuBtn.setAttribute('aria-expanded', String(open));
+          if (open) {
+            window.setTimeout(() => {
+              const onDoc = (click: MouseEvent) => {
+                if (!approveGroup.contains(click.target as Node)) {
+                  menu.hidden = true;
+                  menuBtn.setAttribute('aria-expanded', 'false');
+                  document.removeEventListener('mousedown', onDoc);
+                }
+              };
+              document.addEventListener('mousedown', onDoc);
+            }, 0);
+          }
+        });
+        approveGroup.append(approve, menuBtn, menu);
+        buttons.appendChild(approveGroup);
+      }
+      if (rejectOption) {
+        const reject = el('button', 'secondary-btn small', 'Reject') as HTMLButtonElement;
+        reject.type = 'button';
+        reject.addEventListener('click', () => respond(false, 'once', rejectOption.optionId));
+        buttons.appendChild(reject);
+      }
+      // Fall back to raw ACP options when neither allow nor reject is present.
+      if (!allowOption && !rejectOption) {
+        for (const option of msg.options) {
+          const button = el(
+            'button',
+            option.kind.startsWith('allow') ? 'primary-btn small' : 'secondary-btn small',
+            option.name,
+          ) as HTMLButtonElement;
+          button.type = 'button';
+          button.addEventListener('click', () =>
+            respond(option.kind.startsWith('allow'), 'once', option.optionId),
+          );
+          buttons.appendChild(button);
+        }
       }
       copy.appendChild(buttons);
       feed.appendChild(card);
       scrollFeed();
       break;
     }
+
+    case 'secretRequest': {
+      const feed = ensureFeedClearEmpty();
+      const card = el('div', 'secret-card');
+      card.setAttribute('role', 'group');
+      card.setAttribute('aria-label', msg.title);
+      card.append(el('div', 'secret-icon', '⚿'), el('div', 'secret-copy'));
+      const copy = card.querySelector('.secret-copy')!;
+      copy.append(el('strong', undefined, msg.title));
+      if (msg.detail) {
+        copy.append(el('p', 'secret-detail', msg.detail));
+      }
+
+      let selectedConnectionId = '';
+      const fieldInputs = new Map<string, HTMLInputElement>();
+
+      if (msg.connections?.length) {
+        const connectionHost = el('div', 'secret-connections');
+        connectionHost.append(el('div', 'secret-label', 'IDE connections'));
+        const list = el('div', 'secret-connection-list');
+        const selectConnection = (id: string, button: HTMLButtonElement) => {
+          selectedConnectionId = id;
+          for (const child of Array.from(list.children)) {
+            child.classList.remove('selected');
+          }
+          button.classList.add('selected');
+          const profile = msg.connections?.find((entry) => entry.id === id);
+          for (const field of msg.fields) {
+            const input = fieldInputs.get(field.name);
+            if (!input || field.kind === 'password' || field.kind === 'token') {
+              continue;
+            }
+            if (!profile) {
+              continue;
+            }
+            if (field.kind === 'host' && profile.host) {
+              input.value = profile.host;
+            } else if (field.kind === 'port' && profile.port) {
+              input.value = profile.port;
+            } else if (field.kind === 'database' && profile.database) {
+              input.value = profile.database;
+            } else if (field.kind === 'username' && profile.username) {
+              input.value = profile.username;
+            }
+          }
+        };
+        const other = el('button', 'secret-connection selected', 'Other / enter manually') as HTMLButtonElement;
+        other.type = 'button';
+        other.addEventListener('click', () => selectConnection('', other));
+        list.appendChild(other);
+        for (const profile of msg.connections) {
+          const button = el(
+            'button',
+            'secret-connection',
+            [
+              profile.label,
+              [profile.host, profile.port].filter(Boolean).join(':'),
+              profile.database,
+              profile.username,
+            ]
+              .filter(Boolean)
+              .join(' · '),
+          ) as HTMLButtonElement;
+          button.type = 'button';
+          button.title = `${profile.source}: ${profile.host}`;
+          button.addEventListener('click', () => selectConnection(profile.id, button));
+          list.appendChild(button);
+        }
+        connectionHost.appendChild(list);
+        copy.appendChild(connectionHost);
+      }
+
+      const form = el('div', 'secret-form');
+      if (msg.mode === 'collect') {
+        const keyRow = el('label', 'secret-field');
+        keyRow.append(el('span', undefined, 'Key'));
+        const keyInput = document.createElement('input');
+        keyInput.type = 'text';
+        keyInput.placeholder = 'postgres/prod';
+        keyInput.value = msg.keyHint ?? '';
+        keyInput.autocomplete = 'off';
+        keyRow.appendChild(keyInput);
+        form.appendChild(keyRow);
+        fieldInputs.set('__key__', keyInput);
+      }
+
+      for (const field of msg.fields) {
+        const row = el('label', 'secret-field');
+        row.append(el('span', undefined, field.label + (field.required === false ? ' (optional)' : '')));
+        const input = document.createElement('input');
+        input.type =
+          field.kind === 'password' || field.kind === 'token' ? 'password' : 'text';
+        input.placeholder = field.label;
+        input.value = field.value ?? '';
+        input.autocomplete =
+          field.kind === 'password' || field.kind === 'token' ? 'new-password' : 'off';
+        input.spellcheck = false;
+        row.appendChild(input);
+        form.appendChild(row);
+        fieldInputs.set(field.name, input);
+      }
+      copy.appendChild(form);
+
+      const actions = el('div', 'secret-actions');
+      const cancel = el('button', 'secondary-btn small', 'Cancel') as HTMLButtonElement;
+      cancel.type = 'button';
+      cancel.addEventListener('click', () => {
+        post({ type: 'secretResponse', requestId: msg.requestId, cancelled: true });
+        card.remove();
+      });
+      const save = el(
+        'button',
+        'primary-btn small',
+        msg.mode === 'update' ? 'Update & continue' : 'Store & continue',
+      ) as HTMLButtonElement;
+      save.type = 'button';
+      save.addEventListener('click', () => {
+        const payload: Record<string, string> = {};
+        for (const field of msg.fields) {
+          const input = fieldInputs.get(field.name);
+          const value = input?.value.trim() ?? '';
+          if (field.required !== false && !value && !selectedConnectionId) {
+            input?.focus();
+            return;
+          }
+          if (
+            field.required !== false &&
+            !value &&
+            selectedConnectionId &&
+            (field.kind === 'password' || field.kind === 'token' || field.kind === 'username')
+          ) {
+            // Still require password / username when using a connection profile.
+            if (field.kind === 'password' || field.kind === 'token') {
+              input?.focus();
+              return;
+            }
+            const profile = msg.connections?.find((entry) => entry.id === selectedConnectionId);
+            if (field.kind === 'username' && !profile?.username) {
+              input?.focus();
+              return;
+            }
+          }
+          if (value) {
+            payload[field.name] = value;
+          }
+        }
+        const keyInput = fieldInputs.get('__key__');
+        post({
+          type: 'secretResponse',
+          requestId: msg.requestId,
+          values: payload,
+          connectionId: selectedConnectionId || undefined,
+          key: keyInput?.value.trim() || msg.keyHint,
+          label: keyInput?.value.trim() || msg.keyHint,
+        });
+        // Clear inputs so values do not linger in the DOM.
+        for (const input of fieldInputs.values()) {
+          input.value = '';
+        }
+        card.remove();
+      });
+      actions.append(cancel, save);
+      copy.appendChild(actions);
+      feed.appendChild(card);
+      scrollFeed();
+      const firstEmpty = msg.fields
+        .map((field) => fieldInputs.get(field.name))
+        .find((input) => input && !input.value);
+      (firstEmpty ?? fieldInputs.get('__key__'))?.focus();
+      break;
+    }
+
+    case 'secretsUpdated':
+      state.secrets = msg.secrets;
+      state.ideConnections = msg.ideConnections;
+      break;
+
+    case 'secretRevealed':
+      state.revealedSecrets[`${msg.id}:${msg.field}`] = msg.value;
+      break;
 
     case 'turnEnd': {
       const turn = state.turns.get(msg.turnId);
@@ -2842,6 +3401,7 @@ function syncControlsFromState(): void {
     effort.value = state.thinkingEffort;
   }
   renderControlsMenu();
+  renderExpertSelect();
   renderModelMenu();
   updateContextMeter();
 }
@@ -2898,11 +3458,12 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
   addSessionMenuItem(menu, 'Open', () => {
     state.historyOpen = false;
     renderHistoryMenu();
-    clearFeed(false);
     if (kind === 'local') {
-      post({ type: 'openSession', sessionId: id });
+      const saved = state.sessions.find((session) => session.id === id);
+      activateLocalTab(id, saved?.title || 'Chat');
       return;
     }
+    clearFeed(false);
     post({ type: 'openCosmosSession', agentId: id });
   });
 
@@ -2983,18 +3544,61 @@ function openSessionMenu(event: MouseEvent, kind: 'local' | 'cosmos', id: string
   menu.style.top = `${Math.min(event.clientY, window.innerHeight - menuHeight)}px`;
 }
 
+function relativeTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) {
+    return '';
+  }
+  const delta = Date.now() - ms;
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (delta < 45_000) {
+    return 'Just now';
+  }
+  if (delta < hour) {
+    const mins = Math.max(1, Math.round(delta / minute));
+    return `${mins}m ago`;
+  }
+  if (delta < day) {
+    const hours = Math.max(1, Math.round(delta / hour));
+    return `${hours}h ago`;
+  }
+  if (delta < 7 * day) {
+    const days = Math.max(1, Math.round(delta / day));
+    return `${days}d ago`;
+  }
+  return new Date(ms).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+}
+
+function shortWorkspaceLabel(location: string): string {
+  const trimmed = location.trim();
+  if (!trimmed || trimmed === 'No file location') {
+    return 'No folder';
+  }
+  const normalized = trimmed.replace(/\\/g, '/');
+  const parts = normalized.split('/').filter(Boolean);
+  return parts[parts.length - 1] || trimmed;
+}
+
 function createSessionLocationGroup(
   container: HTMLElement,
   location: string,
   count: number,
   open = false,
+  options?: { flat?: boolean },
 ): HTMLElement {
+  if (options?.flat) {
+    const items = el('div', 'session-location-items flat');
+    container.appendChild(items);
+    return items;
+  }
   const details = el('details', 'session-location-group') as HTMLDetailsElement;
   details.open = open;
   const summary = el('summary', 'session-location-summary');
   summary.title = location;
   summary.append(
-    el('span', 'session-location-name', location),
+    el('span', 'session-location-name', shortWorkspaceLabel(location)),
     el('span', 'session-location-count', String(count)),
   );
   const items = el('div', 'session-location-items');
@@ -3025,14 +3629,14 @@ function sessionMatchesHistoryFilter(
 
 function appendLocalSessionGroups(container: HTMLElement, deletable = false): void {
   if (!state.sessions.length) {
-    container.appendChild(el('div', 'usage-note', 'Saved chats appear here after the first message.'));
+    container.appendChild(el('div', 'usage-note', 'Chats show up here after you send the first message.'));
     return;
   }
   const filtered = state.sessions.filter((session) =>
     sessionMatchesHistoryFilter(session, state.historyFilter),
   );
   if (!filtered.length) {
-    container.appendChild(el('div', 'usage-note', 'No saved chats match that search.'));
+    container.appendChild(el('div', 'usage-note', 'No chats match that search.'));
     return;
   }
   const groups = new Map<string, typeof state.sessions>();
@@ -3051,11 +3655,14 @@ function appendLocalSessionGroups(container: HTMLElement, deletable = false): vo
     }
     return 0;
   });
+  const flatten = orderedGroups.length <= 1;
   for (const [location, sessions] of orderedGroups) {
     const isCurrentWorkspace = Boolean(
       currentWorkspace && normalizeWorkspaceLocation(location) === currentWorkspace,
     );
-    const items = createSessionLocationGroup(container, location, sessions.length, isCurrentWorkspace);
+    const items = createSessionLocationGroup(container, location, sessions.length, isCurrentWorkspace || flatten, {
+      flat: flatten,
+    });
     for (const session of sessions) {
       const button = el(
         'button',
@@ -3064,19 +3671,23 @@ function appendLocalSessionGroups(container: HTMLElement, deletable = false): vo
         }`,
       );
       button.type = 'button';
-      const when = session.updatedAt ? new Date(session.updatedAt).toLocaleString() : '';
+      const when = session.updatedAt ? relativeTime(session.updatedAt) : '';
       const meta = el('small', 'history-item-meta');
       if (when) {
-        meta.appendChild(document.createTextNode(when));
+        meta.appendChild(el('span', 'history-time', when));
       }
-      const routeParts = [session.lastModelLabel, session.lastEffort].filter(Boolean);
+      const routeParts = [session.lastModelLabel].filter(Boolean);
       if (routeParts.length) {
         if (when) {
           meta.appendChild(document.createTextNode(' · '));
         }
         meta.appendChild(el('span', 'history-route-badge', routeParts.join(' · ')));
       }
-      button.append(el('strong', undefined, session.title || 'New chat'), meta);
+      const title = (session.title || 'Chat').trim() || 'Chat';
+      button.title = session.updatedAt
+        ? `${title}\n${new Date(session.updatedAt).toLocaleString()}`
+        : title;
+      button.append(el('strong', undefined, title), meta);
       button.addEventListener('click', () => {
         if (state.historySelectMode) {
           if (state.selectedLocalIds.has(session.id)) {
@@ -3089,8 +3700,7 @@ function appendLocalSessionGroups(container: HTMLElement, deletable = false): vo
         }
         state.historyOpen = false;
         renderHistoryMenu();
-        clearFeed(false);
-        post({ type: 'openSession', sessionId: session.id });
+        activateLocalTab(session.id, title);
       });
       button.addEventListener('contextmenu', (event) => openSessionMenu(event, 'local', session.id));
       const row = el('div', 'session-row');
@@ -3098,7 +3708,7 @@ function appendLocalSessionGroups(container: HTMLElement, deletable = false): vo
         const check = el('input', 'history-check') as HTMLInputElement;
         check.type = 'checkbox';
         check.checked = state.selectedLocalIds.has(session.id);
-        check.setAttribute('aria-label', `Select ${session.title || 'chat'}`);
+        check.setAttribute('aria-label', `Select ${title}`);
         check.addEventListener('click', (event) => event.stopPropagation());
         check.addEventListener('change', () => {
           if (check.checked) {
@@ -3205,9 +3815,10 @@ function appendCosmosSessionGroups(container: HTMLElement): void {
         }${agent.archived ? ' archived' : ''}${agent.pinned ? ' pinned-session' : ''}`,
       );
       button.type = 'button';
-      const updated = agent.updatedAt && Number.isFinite(Date.parse(agent.updatedAt))
-        ? new Date(agent.updatedAt).toLocaleString()
-        : agent.updatedAt || 'Cosmos';
+      const updated =
+        agent.updatedAt && Number.isFinite(Date.parse(agent.updatedAt))
+          ? relativeTime(agent.updatedAt)
+          : agent.updatedAt || 'Cosmos';
       const meta = el('small', 'history-item-meta');
       const badges: string[] = [];
       if (agent.pinned) {
@@ -3216,7 +3827,7 @@ function appendCosmosSessionGroups(container: HTMLElement): void {
       if (agent.archived) {
         badges.push('Archived');
       }
-      meta.appendChild(document.createTextNode(updated));
+      meta.appendChild(el('span', 'history-time', updated));
       if (badges.length) {
         meta.appendChild(document.createTextNode(' · '));
         meta.appendChild(el('span', 'history-route-badge', badges.join(' · ')));
@@ -3263,7 +3874,9 @@ function appendCosmosSessionGroups(container: HTMLElement): void {
 }
 
 function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'): void {
-  const bar = el('div', 'history-select-bar');
+  const bar = el('div', 'history-select-bar history-header');
+  bar.appendChild(el('div', 'history-heading', kind === 'local' ? 'Chats' : 'Cosmos'));
+  const actions = el('div', 'history-header-actions');
   const toggle = el(
     'button',
     `text-button${state.historySelectMode ? ' selected' : ''}`,
@@ -3279,10 +3892,10 @@ function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'):
     }
     renderHistoryMenu();
   });
-  bar.appendChild(toggle);
+  actions.appendChild(toggle);
 
   if (state.historySelectMode) {
-    const selectAll = el('button', 'text-button', 'Select all') as HTMLButtonElement;
+    const selectAll = el('button', 'text-button', 'All') as HTMLButtonElement;
     selectAll.type = 'button';
     selectAll.addEventListener('click', () => {
       if (kind === 'local') {
@@ -3298,7 +3911,7 @@ function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'):
       }
       renderHistoryMenu();
     });
-    bar.appendChild(selectAll);
+    actions.appendChild(selectAll);
 
     const selectedCount =
       kind === 'local' ? state.selectedLocalIds.size : state.selectedCosmosIds.size;
@@ -3333,8 +3946,9 @@ function appendHistorySelectBar(popover: HTMLElement, kind: 'local' | 'cosmos'):
       post({ type: 'deleteCosmosSessions', agentIds: ids });
       renderHistoryMenu();
     });
-    bar.appendChild(remove);
+    actions.appendChild(remove);
   }
+  bar.appendChild(actions);
   popover.appendChild(bar);
 }
 
@@ -3385,24 +3999,33 @@ function renderHistoryMenu(): void {
       state.cosmosHistoryFilter = search.value;
       refreshCosmosList();
     });
-    popover.append(search, tools, kicker, list);
+    popover.append(
+      search,
+      tools,
+      kicker,
+      list,
+      el('div', 'history-tip', 'Right-click for pin, archive, or delete'),
+    );
     refreshCosmosList();
   } else {
     appendHistorySelectBar(popover, 'local');
     const search = el('input', 'history-search') as HTMLInputElement;
     search.type = 'search';
-    search.placeholder = 'Search chats';
+    search.placeholder = 'Search';
     search.value = state.historyFilter;
-    search.setAttribute('aria-label', 'Search saved chats');
+    search.setAttribute('aria-label', 'Search chats');
     const kicker = el('div', 'usage-kicker');
     const list = el('div', 'history-list');
+    const tip = el('div', 'history-tip', 'Open adds a tab · Right-click for more');
     const refreshLocalList = () => {
       const matchCount = state.sessions.filter((session) =>
         sessionMatchesHistoryFilter(session, state.historyFilter),
       ).length;
       kicker.textContent = state.historyFilter.trim()
-        ? `Local · ${matchCount} of ${state.sessions.length}`
-        : `Local · ${state.sessions.length}`;
+        ? `${matchCount} of ${state.sessions.length}`
+        : state.sessions.length
+          ? `${state.sessions.length} saved`
+          : 'No saved chats yet';
       list.innerHTML = '';
       appendLocalSessionGroups(list);
     };
@@ -3410,18 +4033,9 @@ function renderHistoryMenu(): void {
       state.historyFilter = search.value;
       refreshLocalList();
     });
-    popover.append(search, kicker, list);
+    popover.append(search, kicker, list, tip);
     refreshLocalList();
   }
-  popover.appendChild(
-    el(
-      'div',
-      'usage-note',
-      state.surface === 'cosmos'
-        ? 'Right-click a Cosmos chat to rename, pin/unpin, archive, bring local, or delete. Use Select for bulk delete.'
-        : 'Right-click a local chat to rename, duplicate, copy/export, push, or delete. Use Select for bulk delete.',
-    ),
-  );
 }
 
 function renderBackgroundTasks(): void {
@@ -3487,26 +4101,76 @@ function renderBackgroundTasks(): void {
   actions.appendChild(menu);
 }
 
-function showSessionHistory(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
-  clearFeed(messages.length === 0);
+function showSessionSwitching(): void {
   const feed = document.getElementById('feed');
   if (!feed) {
     return;
   }
-  for (const message of messages) {
+  state.turns.clear();
+  feed.replaceChildren(el('div', 'session-switching', 'Opening chat…'));
+}
+
+function showSessionHistory(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
+  const feed = document.getElementById('feed');
+  if (!feed) {
+    return;
+  }
+  state.turns.clear();
+  if (!messages.length) {
+    clearFeed(true);
+    return;
+  }
+
+  // Batch DOM writes; defer expensive markdown for older assistant turns.
+  const frag = document.createDocumentFragment();
+  const pendingMarkdown: Array<{ el: HTMLElement; text: string }> = [];
+  const markdownBudget = 8;
+  const richAssistant = new Set<number>();
+  let remaining = markdownBudget;
+  for (let index = messages.length - 1; index >= 0 && remaining > 0; index -= 1) {
+    if (messages[index].role === 'assistant') {
+      richAssistant.add(index);
+      remaining -= 1;
+    }
+  }
+
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
     if (message.role === 'user') {
       const user = el('div', 'msg-user');
       user.appendChild(document.createTextNode(message.text));
-      feed.appendChild(user);
+      frag.appendChild(user);
       continue;
     }
     const turn = el('div', 'turn');
     const markdown = el('div', 'markdown');
-    markdown.innerHTML = renderMarkdown(message.text);
+    if (richAssistant.has(index)) {
+      pendingMarkdown.push({ el: markdown, text: message.text });
+      markdown.textContent = message.text.slice(0, 4000);
+    } else {
+      markdown.textContent = message.text;
+      markdown.classList.add('plain');
+    }
     turn.appendChild(markdown);
-    feed.appendChild(turn);
+    frag.appendChild(turn);
   }
+
+  feed.replaceChildren(frag);
   feed.scrollTop = feed.scrollHeight;
+
+  // Upgrade recent assistant turns to full markdown after first paint.
+  if (pendingMarkdown.length) {
+    window.requestAnimationFrame(() => {
+      for (const item of pendingMarkdown) {
+        if (!item.el.isConnected) {
+          continue;
+        }
+        item.el.innerHTML = renderMarkdown(item.text);
+        item.el.classList.remove('plain');
+      }
+      feed.scrollTop = feed.scrollHeight;
+    });
+  }
 }
 
 function scrollFeed(): void {
@@ -3571,6 +4235,16 @@ function baseName(filePath: string): string {
   return parts[parts.length - 1] || filePath;
 }
 
+/** Native optgroup labels often paint white-on-white in Electron; use a disabled row instead. */
+function appendSelectGroupLabel(select: HTMLSelectElement, label: string): void {
+  const header = document.createElement('option');
+  header.disabled = true;
+  header.value = '';
+  header.textContent = `— ${label} —`;
+  header.className = 'select-group-label';
+  select.appendChild(header);
+}
+
 function appendSelect(
   options: Array<{ id: string; label: string }>,
   selected: string,
@@ -3623,9 +4297,10 @@ function selectWithNew(
   message: 'createCosmosEnvironment' | 'createCosmosProject',
 ): HTMLElement {
   const wrap = el('div', 'cosmos-create');
-  const add = el('button', 'cosmos-new', 'New') as HTMLButtonElement;
+  const add = el('button', 'cosmos-new', '+') as HTMLButtonElement;
   add.type = 'button';
   add.title = title;
+  add.setAttribute('aria-label', title);
   add.addEventListener('click', () => post({ type: message }));
   wrap.append(select, add);
   return wrap;
@@ -3707,61 +4382,64 @@ function renderCosmosTarget(): void {
   if (!open) {
     return;
   }
-  if (row.dataset.initialized !== 'true') {
-    row.appendChild(
-      selectWithNew(
-        appendSelect([], '', 'Select environment', (environmentId) => {
-          state.cosmos = { ...state.cosmos, environmentId };
-          post({ type: 'setCosmosEnvironment', environmentId });
-        },
-        ),
-        'Create a Cosmos environment',
-        'createCosmosEnvironment',
-      ),
-    );
-    row.appendChild(
-      selectWithNew(
-        appendSelect([], '', 'Select location', (projectId) => {
-          state.cosmos = { ...state.cosmos, projectId };
-          post({ type: 'setCosmosProject', projectId });
-        },
-        ),
-        'Create a Cosmos file location',
-        'createCosmosProject',
-      ),
-    );
-    const privacy = el('label', 'cosmos-private');
-    const input = document.createElement('input');
-    input.type = 'checkbox';
-    input.title = 'Private session';
-    input.addEventListener('change', () => {
-      state.cosmos = { ...state.cosmos, privateSession: input.checked };
-      post({ type: 'setCosmosPrivate', enabled: input.checked });
+  const expert = document.getElementById('expert-select');
+  if (row.dataset.initialized !== 'v4') {
+    const keepExpert = expert instanceof HTMLSelectElement ? expert : null;
+    row.replaceChildren();
+    if (keepExpert) {
+      row.appendChild(keepExpert);
+    }
+    const envSelect = appendSelect([], '', 'Environment', (environmentId) => {
+      state.cosmos = { ...state.cosmos, environmentId };
+      post({ type: 'setCosmosEnvironment', environmentId });
     });
-    privacy.append(document.createTextNode('Private'), input);
-    row.appendChild(privacy);
-    row.dataset.initialized = 'true';
+    envSelect.classList.add('meta-select');
+    row.appendChild(
+      selectWithNew(envSelect, 'New environment', 'createCosmosEnvironment'),
+    );
+    const locSelect = appendSelect([], '', 'Location', (projectId) => {
+      state.cosmos = { ...state.cosmos, projectId };
+      post({ type: 'setCosmosProject', projectId });
+    });
+    locSelect.classList.add('meta-select');
+    row.appendChild(
+      selectWithNew(locSelect, 'New location', 'createCosmosProject'),
+    );
+    row.dataset.initialized = 'v4';
   }
 
-  const selects = row.querySelectorAll<HTMLSelectElement>('.settings-select');
-  if (selects.length >= 2) {
+  const selects = row.querySelectorAll<HTMLSelectElement>('.meta-select, .settings-select');
+  const env = [...selects].find((item) => item.id !== 'expert-select');
+  const loc = [...selects].filter((item) => item.id !== 'expert-select')[1];
+  if (env) {
     syncSelectOptions(
-      selects[0],
+      env,
       state.cosmos.environments.map((environment) => ({ id: environment.id, label: environment.name })),
       state.cosmos.environmentId,
-      'Select environment',
+      'Environment',
     );
+  }
+  if (loc) {
     syncSelectOptions(
-      selects[1],
+      loc,
       (state.cosmos.projects ?? []).map((project) => ({ id: project.id, label: project.name })),
       state.cosmos.projectId ?? '',
-      'Select location',
+      'Location',
     );
   }
-  const privacy = row.querySelector<HTMLInputElement>('.cosmos-private input');
-  if (privacy) {
-    privacy.checked = state.cosmos.privateSession;
+  renderComposerPrivateToggle();
+  renderExpertSelect();
+}
+
+function renderComposerPrivateToggle(): void {
+  const toggle = document.getElementById('composer-private') as HTMLLabelElement | null;
+  const input = toggle?.querySelector('input');
+  if (!toggle || !(input instanceof HTMLInputElement)) {
+    return;
   }
+  const onCosmos = state.surface === 'cosmos';
+  toggle.hidden = !onCosmos;
+  input.checked = state.cosmos.privateSession;
 }
 
 function lastSnippet(): string {
@@ -3856,21 +4534,21 @@ function renderSurfaceChrome(): void {
     }
   }
 
-  const bar = document.getElementById('cosmos-bar');
-  if (bar) {
-    bar.innerHTML = '';
-    const onCosmos = state.surface === 'cosmos';
-    bar.classList.toggle('open', onCosmos);
-    if (onCosmos) {
-      appendCosmosOptions(bar);
-      if (state.cosmos.status) {
-        bar.appendChild(el('div', 'cosmos-hint', state.cosmos.status));
-      }
-    }
-  }
+  // Chat uses the bottom composer targets only — no duplicate top Cosmos bar.
   renderCosmosTarget();
+  renderExpertSelect();
+  renderComposerPrivateToggle();
+  renderControlsMenu();
   setCosmosComposerVisible(true);
   renderModelMenu();
+  renderSessionTabs();
+  const prompt = document.getElementById('prompt') as HTMLTextAreaElement | null;
+  if (prompt && !state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
+    prompt.placeholder =
+      state.surface === 'cosmos'
+        ? 'Message this Cosmos session…'
+        : 'Ask Auggie anything…';
+  }
 }
 
 function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
@@ -3880,15 +4558,13 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
   state.surfaceTransitioning = true;
   app.classList.add('surface-changing');
   state.surface = surface;
+  state.controlsOpen = false;
   // Don't carry the previous surface's transcript into the other pane.
   clearFeed(true);
   state.agentChanges = [];
   renderSurfaceChrome();
   renderChips();
   renderHistoryMenu();
-  if (state.controlsOpen) {
-    renderControlsMenu();
-  }
   if (app.dataset.surface === 'control') {
     renderControl();
   }
@@ -3914,7 +4590,7 @@ function controlCard(title: string): HTMLDetailsElement {
     }
   });
   const summary = document.createElement('summary');
-  summary.className = 'settings-label';
+  summary.className = 'control-card-title';
   summary.textContent = title;
   const body = document.createElement('div');
   body.className = 'control-card-body';
@@ -3995,61 +4671,66 @@ function renderControl(): void {
   scroll.innerHTML = '';
 
   const hero = el('div', 'control-hero');
-  hero.append(
-    el('h1', undefined, 'Auggie'),
-    el('p', undefined, 'Local and Cosmos controls, agent mode, and account settings.'),
-  );
-  const openLarge = el('button', 'choice-chip selected', 'Open full screen');
+  hero.append(el('h1', undefined, 'Settings'));
+  const openLarge = el('button', 'control-link', 'Open full screen') as HTMLButtonElement;
   openLarge.type = 'button';
   openLarge.addEventListener('click', () => post({ type: 'openControlPanel' }));
   hero.appendChild(openLarge);
   scroll.appendChild(hero);
 
-  const surfaceCard = controlCard('SURFACE');
+  const surfaceCard = controlCard('Surface');
   const switcher = el('div', 'surface-switch');
   switcher.id = 'surface-switch';
   surfaceCard.appendChild(switcher);
-  const cosmosHost = el('div', 'cosmos-bar open');
-  appendCosmosOptions(cosmosHost);
-  surfaceCard.appendChild(cosmosHost);
+  if (state.surface === 'cosmos') {
+    const cosmosHost = el('div', 'cosmos-bar open');
+    appendCosmosOptions(cosmosHost);
+    surfaceCard.appendChild(cosmosHost);
+  } else {
+    surfaceCard.appendChild(
+      el('div', 'control-note', 'Mode and permissions apply on Local.'),
+    );
+  }
   scroll.appendChild(surfaceCard);
   renderSurfaceChrome();
 
-  const modeCard = controlCard('AGENT MODE');
-  const modes = el('div', 'choice-scroll wrap');
-  (Object.keys(MODE_DETAILS) as AppMode[]).forEach((modeId) => {
-    const mode = MODE_DETAILS[modeId];
-    const button = el(
-      'button',
-      `choice-chip${state.appMode === modeId ? ' selected' : ''}`,
-      `${mode.icon} ${mode.label}`,
-    );
-    button.type = 'button';
-    button.title = mode.description;
-    button.addEventListener('click', () => post({ type: 'setAppMode', mode: modeId }));
-    modes.appendChild(button);
-  });
-  modeCard.appendChild(modes);
-  scroll.appendChild(modeCard);
+  if (state.surface === 'local') {
+    const modeCard = controlCard('Agent mode');
+    const modes = el('div', 'choice-scroll wrap');
+    (Object.keys(MODE_DETAILS) as AppMode[]).forEach((modeId) => {
+      const mode = MODE_DETAILS[modeId];
+      const button = el(
+        'button',
+        `choice-chip${state.appMode === modeId ? ' selected' : ''}`,
+        `${mode.icon} ${mode.label}`,
+      );
+      button.type = 'button';
+      button.title = mode.description;
+      button.addEventListener('click', () => post({ type: 'setAppMode', mode: modeId }));
+      modes.appendChild(button);
+    });
+    modeCard.appendChild(modes);
+    scroll.appendChild(modeCard);
 
-  const permissionCard = controlCard('PERMISSIONS');
-  const permissions = el('div', 'choice-scroll wrap');
-  (Object.keys(PERMISSION_DETAILS) as PermissionProfile[]).forEach((profileId) => {
-    const profile = PERMISSION_DETAILS[profileId];
-    const button = el(
-      'button',
-      `choice-chip${state.permissionProfile === profileId ? ' selected' : ''}`,
-      profile.label,
-    );
-    button.type = 'button';
-    button.title = profile.description;
-    button.addEventListener('click', () => post({ type: 'setPermissionProfile', profile: profileId }));
-    permissions.appendChild(button);
-  });
-  permissionCard.appendChild(permissions);
-  scroll.appendChild(permissionCard);
+    const permissionCard = controlCard('Permissions');
+    const permissions = el('div', 'choice-scroll wrap');
+    (Object.keys(PERMISSION_DETAILS) as PermissionProfile[]).forEach((profileId) => {
+      const profile = PERMISSION_DETAILS[profileId];
+      const button = el(
+        'button',
+        `choice-chip${state.permissionProfile === profileId ? ' selected' : ''}`,
+        profile.label,
+      );
+      button.type = 'button';
+      button.title = profile.description;
+      button.addEventListener('click', () => post({ type: 'setPermissionProfile', profile: profileId }));
+      permissions.appendChild(button);
+    });
+    permissionCard.appendChild(permissions);
+    scroll.appendChild(permissionCard);
+  }
 
-  const toggleCard = controlCard('BEHAVIOR');
+  const toggleCard = controlCard('Behavior');
   const toggles: Array<[string, boolean, (enabled: boolean) => void]> = [
     ['Sandbox terminal', state.sandboxTerminal, (enabled) => post({ type: 'setSandboxTerminal', enabled })],
     ['Shared browser', state.sharedBrowser, (enabled) => post({ type: 'setSharedBrowser', enabled })],
@@ -4066,13 +4747,180 @@ function renderControl(): void {
   }
   scroll.appendChild(toggleCard);
 
-  const autoCard = controlCard('AUTO ROUTING');
-  autoCard.appendChild(
+  const secretsCard = controlCard('Secrets');
+  secretsCard.appendChild(
     el(
       'p',
       'control-note',
-      'Local only — Cosmos uses the web app’s own models. Efficient prefers lower-cost models, Regular balances cost and capability, and Max prefers the strongest suitable model. Disabled models remain available as fixed picks on Local.',
+      'Stored as key pairs in VS Code Secret Storage. Passwords stay hidden until you unveil them.',
     ),
+  );
+
+  const addForm = el('div', 'secret-panel-add');
+  const addKey = document.createElement('input');
+  addKey.type = 'text';
+  addKey.placeholder = 'Key (e.g. postgres/prod)';
+  addKey.autocomplete = 'off';
+  const addLabel = document.createElement('input');
+  addLabel.type = 'text';
+  addLabel.placeholder = 'Label (optional)';
+  addLabel.autocomplete = 'off';
+  const addUser = document.createElement('input');
+  addUser.type = 'text';
+  addUser.placeholder = 'Username (optional)';
+  addUser.autocomplete = 'off';
+  const addPass = document.createElement('input');
+  addPass.type = 'password';
+  addPass.placeholder = 'Password / token';
+  addPass.autocomplete = 'new-password';
+  const addBtn = el('button', 'primary-btn small', 'Add secret') as HTMLButtonElement;
+  addBtn.type = 'button';
+  addBtn.addEventListener('click', () => {
+    const key = addKey.value.trim();
+    const password = addPass.value;
+    if (!key || !password) {
+      addKey.focus();
+      return;
+    }
+    const publicFields: Record<string, string> = {};
+    if (addUser.value.trim()) {
+      publicFields.username = addUser.value.trim();
+    }
+    post({
+      type: 'saveSecret',
+      key,
+      label: addLabel.value.trim() || key,
+      kind: /postgres|pgsql|db|redis|smtp/i.test(key) ? 'connection' : 'credential',
+      publicFields,
+      secretFields: { password },
+    });
+    addKey.value = '';
+    addLabel.value = '';
+    addUser.value = '';
+    addPass.value = '';
+  });
+  addForm.append(addKey, addLabel, addUser, addPass, addBtn);
+  secretsCard.appendChild(addForm);
+
+  if (state.ideConnections.length) {
+    secretsCard.appendChild(
+      el(
+        'p',
+        'control-note',
+        `${state.ideConnections.length} Postgres connection${state.ideConnections.length === 1 ? '' : 's'} detected in the IDE — Auggie can offer them when you ask to connect.`,
+      ),
+    );
+  }
+
+  const list = el('div', 'secret-panel-list');
+  if (!state.secrets.length) {
+    list.appendChild(el('p', 'control-note', 'No secrets stored yet.'));
+  }
+  for (const entry of state.secrets) {
+    const row = el('div', 'secret-panel-row');
+    const head = el('div', 'secret-panel-head');
+    head.append(
+      el('strong', undefined, entry.key),
+      el('span', 'secret-panel-meta', entry.label !== entry.key ? entry.label : entry.kind),
+    );
+    row.appendChild(head);
+
+    const publicBits = Object.entries(entry.publicFields)
+      .map(([name, value]) => `${name}=${value}`)
+      .join(' · ');
+    if (publicBits) {
+      row.appendChild(el('div', 'secret-panel-public', publicBits));
+    }
+
+    for (const field of entry.secretFields) {
+      const revealKey = `${entry.id}:${field}`;
+      const fieldRow = el('div', 'secret-panel-secret');
+      const label = el('code', undefined, field);
+      const valueEl = el('span', 'secret-panel-value', '••••••••');
+      const unveiled = state.revealedSecrets[revealKey];
+      if (unveiled !== undefined) {
+        valueEl.textContent = unveiled || '(empty)';
+        valueEl.classList.add('unveiled');
+      }
+      const unveil = el(
+        'button',
+        'secondary-btn small',
+        unveiled !== undefined ? 'Hide' : 'Unveil',
+      ) as HTMLButtonElement;
+      unveil.type = 'button';
+      unveil.addEventListener('click', () => {
+        if (unveiled !== undefined) {
+          delete state.revealedSecrets[revealKey];
+          renderControl();
+          return;
+        }
+        post({
+          type: 'revealSecret',
+          id: entry.id,
+          field,
+          requestId: `reveal-${entry.id}-${field}-${Date.now()}`,
+        });
+      });
+      const update = el('button', 'secondary-btn small', 'Update') as HTMLButtonElement;
+      update.type = 'button';
+      update.addEventListener('click', () => {
+        const next = window.prompt(`New value for ${entry.key} → ${field}`, '');
+        if (next === null) {
+          return;
+        }
+        if (!next.trim()) {
+          return;
+        }
+        post({
+          type: 'saveSecret',
+          id: entry.id,
+          key: entry.key,
+          label: entry.label,
+          kind: entry.kind,
+          publicFields: entry.publicFields,
+          secretFields: { [field]: next },
+        });
+        delete state.revealedSecrets[revealKey];
+      });
+      fieldRow.append(label, valueEl, unveil, update);
+      row.appendChild(fieldRow);
+    }
+
+    const actions = el('div', 'secret-panel-actions');
+    const remove = el('button', 'secondary-btn small danger', 'Delete') as HTMLButtonElement;
+    remove.type = 'button';
+    remove.addEventListener('click', () => {
+      if (!window.confirm(`Delete secret “${entry.key}”?`)) {
+        return;
+      }
+      for (const field of entry.secretFields) {
+        delete state.revealedSecrets[`${entry.id}:${field}`];
+      }
+      post({ type: 'deleteSecret', id: entry.id });
+    });
+    actions.appendChild(remove);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+  secretsCard.appendChild(list);
+
+  if (state.secrets.length) {
+    const clearAll = el('button', 'secondary-btn small danger', 'Remove all secrets') as HTMLButtonElement;
+    clearAll.type = 'button';
+    clearAll.addEventListener('click', () => {
+      if (!window.confirm(`Remove all ${state.secrets.length} stored secrets?`)) {
+        return;
+      }
+      state.revealedSecrets = {};
+      post({ type: 'deleteAllSecrets' });
+    });
+    secretsCard.appendChild(clearAll);
+  }
+  scroll.appendChild(secretsCard);
+
+  const autoCard = controlCard('Auto routing');
+  autoCard.appendChild(
+    el('p', 'control-note', 'Local only. Disable models you do not want Auto to pick.'),
   );
   const eligibility = el('div', 'auto-eligibility');
   for (const model of availableModels()) {
@@ -4206,13 +5054,9 @@ function renderControl(): void {
   autoCard.appendChild(resetAuto);
   scroll.appendChild(autoCard);
 
-  const browserCard = controlCard('BROWSER');
+  const browserCard = controlCard('Browser');
   browserCard.appendChild(
-    el(
-      'div',
-      'cosmos-hint',
-      'Opens a shared browser tab in this window. Leave the address empty for a blank page, or enter a self-hosted GitLab URL and sign in there. Turn on Laser in that tab to circle what Auggie should click.',
-    ),
+    el('div', 'control-note', 'Shared editor browser. Optional GitLab URL.'),
   );
   const gitlabInput = document.createElement('input');
   gitlabInput.className = 'gitlab-url';
@@ -4232,13 +5076,9 @@ function renderControl(): void {
   browserCard.append(gitlabInput, openBrowser, comment);
   scroll.appendChild(browserCard);
 
-  const webCard = controlCard('WEB AGENTS');
+  const webCard = controlCard('Web agents');
   webCard.appendChild(
-    el(
-      'div',
-      'cosmos-hint',
-      'A web agent is a Cosmos session: an expert, a cloud environment, and a file location. Connect a tool, then let Cosmos Advisor create the environment.',
-    ),
+    el('div', 'control-note', 'Cosmos sessions with expert, environment, and location.'),
   );
   const integrationNames: Record<string, string> = {
     'github-app': 'GitHub app',
@@ -4270,13 +5110,9 @@ function renderControl(): void {
   webCard.appendChild(setup);
   scroll.appendChild(webCard);
 
-  const filesCard = controlCard('COSMOS FILES');
+  const filesCard = controlCard('Cosmos files');
   filesCard.appendChild(
-    el(
-      'div',
-      'cosmos-hint',
-      'Browse the Augment Cosmos VFS (same file space as the website). PC paths still attach to chat; Cosmos paths live here.',
-    ),
+    el('div', 'control-note', 'Browse the Cosmos VFS used by the website.'),
   );
   const pathRow = el('div', 'cosmos-row');
   const pathInput = document.createElement('input');
@@ -4394,7 +5230,7 @@ function renderControl(): void {
   filesCard.appendChild(fileList);
   scroll.appendChild(filesCard);
 
-  const modelCard = controlCard('MODEL');
+  const modelCard = controlCard('Model');
   const details = el('details', 'model-dropdown') as HTMLDetailsElement;
   details.appendChild(el('summary', undefined, selectedModelLabel()));
   const models = el('div', 'settings-model-menu');
@@ -4444,7 +5280,7 @@ function renderControl(): void {
   modelCard.appendChild(efforts);
   scroll.appendChild(modelCard);
 
-  const savedCard = controlCard('SESSIONS');
+  const savedCard = controlCard('Sessions');
   const newSession = el('button', 'choice-chip selected', 'New chat') as HTMLButtonElement;
   newSession.type = 'button';
   newSession.addEventListener('click', () => post({ type: 'newChat' }));
@@ -4465,27 +5301,18 @@ function renderControl(): void {
     savedCard.appendChild(el('div', 'usage-kicker', `Local · ${state.sessions.length}`));
     appendLocalSessionGroups(savedCard, true);
   }
-  savedCard.appendChild(
-    el(
-      'div',
-      'cosmos-hint',
-      state.surface === 'local'
-        ? 'Right-click a local chat to rename, duplicate, copy/export, push, or delete.'
-        : 'Right-click a Cosmos chat to rename, pin, archive, bring local, or delete.',
-    ),
-  );
   scroll.appendChild(savedCard);
 
-  const creditCard = controlCard('CREDITS');
-  appendCreditBreakdown(creditCard);
-  const refreshCredits = el('button', 'text-button', 'Refresh usage');
+  const creditCard = controlCard('Usage');
+  appendCreditBreakdown(creditCard, true);
+  const refreshCredits = el('button', 'quiet-btn', 'Refresh') as HTMLButtonElement;
   refreshCredits.type = 'button';
   refreshCredits.addEventListener('click', () => post({ type: 'refreshUsage' }));
   creditCard.appendChild(refreshCredits);
   scroll.appendChild(creditCard);
 
-  const account = controlCard('ACCOUNT');
-  account.appendChild(el('div', 'cosmos-hint', state.auth.message || 'Account'));
+  const account = controlCard('Account');
+  account.appendChild(el('div', 'control-note', state.auth.message || 'Account'));
   const accountRow = el('div', 'cosmos-row');
   const signIn = el('button', 'choice-chip', 'Sign in');
   signIn.type = 'button';

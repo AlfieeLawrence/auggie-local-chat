@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Agentic chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.6.3",
+  "version": "0.7.6",
   "publisher": "augment-local",
   "repository": {
     "type": "git",
@@ -282,7 +282,7 @@
         "auggieChat.cosmosExpertId": {
           "type": "string",
           "default": "",
-          "description": "Cosmos expert used when a chat is pushed to a cloud agent."
+          "description": "Default Cosmos expert for new cloud sessions. Separate from Local agent mode; only used on the Cosmos surface."
         },
         "auggieChat.cosmosAgentId": {
           "type": "string",

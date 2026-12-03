@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-03  
 **Product:** VS Code extension `auggie-local-chat` (publisher `augment-local`)  
-**Version on disk:** `0.6.1`  
-**Git:** tag/release target `0.6.1` (in-extension Cosmos: one `--cloud-agent` session + location; Auto Local-only)  
+**Version on disk:** `0.7.2`  
+**Git:** tag/release target `0.7.2` (streaming change-preview cards from local tracker)  
 **Remote:** https://github.com/AlfieeLawrence/auggie-local-chat (private)  
 **Local path:** `c:\Users\alfie\Local Documents\augment-codevscode extension`  
-**VSIX:** `auggie-local-chat-0.6.1.vsix`
+**VSIX:** `auggie-local-chat-0.7.2.vsix`
 
 Use this file to bring another human/agent up to speed. Prefer this over chat history.
 
@@ -37,6 +37,8 @@ Surfaces: **Local** (ACP + Auto) and **Cosmos** (in-extension chat via CLI auth)
 | **0.5.0** | Auto Router (Efficient / Regular / Max) + history/Cosmos polish + Node 22 / audit-clean deps |
 | **0.6.0** | Brief web-access experiment |
 | **0.6.1** | In-extension Cosmos again: one bound `--cloud-agent` session + location; Auto Local-only |
+| **0.6.4** | Drop duplicate top Cosmos bar; expert picker (not mode/permissions); default `cosmosExpertId`; history open via `session sync` + `--cloud-agent`/`--session` |
+| **0.6.5** | Copilot-style in-place change tally (Keep/Undo, no staging block); slim composer; file edits auto-allow; Approve similar session/workspace |
 
 **Authoring rule:** Never add `Co-authored-by`, never change git config, never rewrite authorship. Commits as Alfie alone.
 
@@ -122,7 +124,9 @@ Needs Node ≥ 22, VS Code/Cursor ≥ 1.100, signed-in `auggie`, Chrome/Edge for
 | `src/autoMemory.ts` | `events.csv` + rolling `state.md` |
 | `src/models.ts` | Default model picker (includes Auto trio) |
 | `src/auggieManager.ts` | ACP client; never seed virtual Auto ids |
-| `src/chatViewProvider.ts` | Webview bridge, Auto settings, credit bind |
+| `src/chatViewProvider.ts` | Webview bridge, Auto settings, credit bind, Secure Store prompts |
+| `src/secretsManager.ts` | VS Code SecretStorage key-pair index + values |
+| `src/postgresConnections.ts` | Read IDE `pgsql.connections` profiles (no passwords) |
 | `src/sessionJournal.ts` | Local session meta/transcript |
 | `src/cosmosCatalog.ts` | Cosmos list/rename/archive/pin/delete |
 | `src/webview/main.ts` + `media/webview.css` | Chat + settings UI |
@@ -232,6 +236,18 @@ Run after Reload with signed-in `auggie` (F5 or installed VSIX).
 
 ---
 
+## 11b. 0.7.0 Secure Store
+
+- In-chat **Secure store** card (`secretRequest`) for username/password without typing into the prompt
+- Pulls IDE Postgres profiles from `pgsql.connections` and asks which connection + only missing fields
+- Values in VS Code **SecretStorage**; Settings → **Secrets** lists key pairs with Unveil / Update / Delete / Remove all
+- Agent tools: `vscode_list_ide_connections`, `vscode_list_secrets`, `vscode_get_secret`, `vscode_request_credentials`, `vscode_update_secret`
+- Password-change / MCP auth failure → `vscode_update_secret` pops the same secure form
+
+Smoke: ask “connect to my postgres” with ≥1 `pgsql.connections` entry → picker + password only; Settings Unveil/Hide; Update; Delete one; Remove all.
+
+---
+
 ## 12. Hard constraints (do not violate)
 
 - No fake quotas / reset dates / invented pricing UI beyond catalog rates  
@@ -245,4 +261,4 @@ Run after Reload with signed-in `auggie` (F5 or installed VSIX).
 
 ## 13. One-paragraph brief
 
-Mature VS Code/Cursor sidebar agentic chat around Augment’s local `auggie` ACP client (Local/Cosmos, MCP, Keep/Undo, background subtasks, CDP browser, account catalogs). **0.5.0** ships client-side **Auto Efficient / Regular / Max** with metadata scoring, output-weighted cost, escalation hold, deny/interrupt guards, dual-file Auto memory, history/Cosmos polish, and a Node 22 / audit-clean toolchain. Virtual Auto ids never reach ACP. Finish §10 smoke, then push/release if ready. Never invent quotas or co-authors.
+Mature VS Code/Cursor sidebar agentic chat around Augment’s local `auggie` ACP client (Local/Cosmos, MCP, Keep/Undo, background subtasks, CDP browser, account catalogs). **0.7.0** adds Secure Store (in-chat credential form, IDE Postgres connection picker, Secrets panel with unveil/update/delete, agent credential tools). Virtual Auto ids never reach ACP. Never invent quotas or co-authors.

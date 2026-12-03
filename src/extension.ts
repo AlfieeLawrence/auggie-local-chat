@@ -3,7 +3,12 @@ import { ChatViewProvider } from './chatViewProvider';
 import { ControlViewProvider, StatusViewProvider } from './controlViewProvider';
 
 export function activate(context: vscode.ExtensionContext): void {
-  const provider = new ChatViewProvider(context.extensionUri, context.globalStorageUri);
+  const provider = new ChatViewProvider(
+    context.extensionUri,
+    context.globalStorageUri,
+    context.secrets,
+    context.globalState,
+  );
   const control = new ControlViewProvider(provider);
   const status = new StatusViewProvider(provider);
 

@@ -50,6 +50,8 @@ export interface AuggieManagerSettings {
   sharedBrowser: boolean;
   cloudMode: boolean;
   cosmosAgentId?: string;
+  /** Local session file from `cloud session sync` — resume history while bound to the web agent. */
+  cosmosSessionPath?: string;
   cosmosFolder?: string;
   cosmosEnvironmentId?: string;
   cosmosEnvironmentLabel?: string;
@@ -171,14 +173,46 @@ export class AuggieManager implements vscode.Disposable {
     {
       resolve: (optionId: string | null) => void;
       options: PermissionRequest['options'];
+      toolKey: string;
     }
   >();
+  /** Copilot-style "approve similar" memory for this ACP session. */
+  private sessionToolAllows = new Set<string>();
   private journal: SessionJournal;
   private cancelRequested = false;
   /** Set by the view provider so the agent can switch VS Code workspaces. */
   moveSession?: (folderPath: string) => Promise<string>;
   /** Pin a local file and, on Cosmos, upload it into the cloud workspace. */
   shareFile?: (filePath: string) => Promise<string>;
+  /** Secure credential / secret store hooks (Local tools only). */
+  secretTools?: {
+    listIdeConnections: () => unknown[];
+    listSecrets: () => unknown[];
+    getSecret: (idOrKey: string) => Promise<{
+      meta: unknown;
+      secrets: Record<string, string>;
+    } | null>;
+    requestCredentials: (input: {
+      title?: string;
+      detail?: string;
+      keyHint?: string;
+      service?: string;
+      fields?: Array<{
+        name: string;
+        label: string;
+        kind: string;
+        required?: boolean;
+        value?: string;
+      }>;
+      includeIdeConnections?: boolean;
+    }) => Promise<string>;
+    updateSecret: (input: {
+      key: string;
+      title?: string;
+      detail?: string;
+      fields?: string[];
+    }) => Promise<string>;
+  };
   private importedNote = '';
   private currentAssistantText = '';
   private spawnSubtask?: (title: string, task: string) => Promise<string>;
@@ -536,11 +570,13 @@ export class AuggieManager implements vscode.Disposable {
 
   async newSession(): Promise<void> {
     await this.enqueueLifecycle(async () => {
+      await this.journal.discardIfEmpty();
       await this.closeClient();
       this.importedNote = '';
       this.journal = new SessionJournal(this.settings.sessionStorageRoot, this.workspaceRoot);
       this.emit({ type: 'sessionUpdated', session: this.journal.info() });
       this.emit({ type: 'contextUsage', usage: this.journal.contextUsage() });
+      this.emit({ type: 'sessionsUpdated', sessions: this.listSessions() });
       if (this.disposed) {
         return;
       }
@@ -563,7 +599,31 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   listSessions() {
+    SessionJournal.pruneEmpty(this.settings.sessionStorageRoot, [this.journal.id]);
     return SessionJournal.list(this.settings.sessionStorageRoot);
+  }
+
+  async discardEmptySession(sessionId?: string): Promise<boolean> {
+    const id = (sessionId ?? this.journal.id).trim();
+    if (!id) {
+      return false;
+    }
+    if (id === this.journal.id) {
+      return this.journal.discardIfEmpty();
+    }
+    const directory = resolveSessionDirectory(this.settings.sessionStorageRoot, id);
+    if (!directory || !fs.existsSync(directory)) {
+      return false;
+    }
+    if (SessionJournal.directoryHasUserContent(directory)) {
+      return false;
+    }
+    try {
+      fs.rmSync(directory, { recursive: true, force: true });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   renameSession(id: string, title: string): string | false {
@@ -649,36 +709,42 @@ export class AuggieManager implements vscode.Disposable {
       return false;
     }
     if (this.journal.id === id) {
-      this.emit({ type: 'sessionUpdated', session: this.journal.info() });
-      this.emit({ type: 'contextUsage', usage: this.journal.contextUsage() });
-      this.emit({ type: 'sessionHistory', messages: this.journal.replay() });
+      this.emitSessionUi(this.journal.replay());
       return true;
     }
     try {
       await this.enqueueLifecycle(async () => {
+        await this.journal.discardIfEmpty();
         await this.closeClient();
         this.journal = new SessionJournal(this.settings.sessionStorageRoot, this.workspaceRoot, id);
-        const transcript = (await this.journal.readTranscript()).trim();
-        this.importedNote = transcript
-          ? `[Rejoined session]\nContinue from this saved conversation.\n\n${transcript.slice(-8000)}`
+        // Paint the transcript immediately from in-memory journal — do not wait on ACP restart.
+        const messages = this.journal.replay();
+        const continuity = messages
+          .map((message) => `${message.role === 'user' ? 'User' : 'Auggie'}: ${message.text}`)
+          .join('\n\n');
+        this.importedNote = continuity
+          ? `[Rejoined session]\nContinue from this saved conversation.\n\n${continuity.slice(-8000)}`
           : '';
+        this.emitSessionUi(messages);
         if (this.disposed) {
           return;
         }
-        if (!this.initPromise) {
-          this.initPromise = this.createClient().finally(() => {
-            this.initPromise = null;
-          });
-        }
+        // Transcript already painted; restart ACP for follow-up turns without blocking first paint.
+        this.initPromise = this.createClient().finally(() => {
+          this.initPromise = null;
+        });
         await this.initPromise;
       });
     } catch {
       return false;
     }
+    return true;
+  }
+
+  private emitSessionUi(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
     this.emit({ type: 'sessionUpdated', session: this.journal.info() });
     this.emit({ type: 'contextUsage', usage: this.journal.contextUsage() });
-    this.emit({ type: 'sessionHistory', messages: this.journal.replay() });
-    return true;
+    this.emit({ type: 'sessionHistory', sessionId: this.journal.id, messages });
   }
 
   addExternalFolder(folderPath: string): void {
@@ -700,7 +766,12 @@ export class AuggieManager implements vscode.Disposable {
         // Caller must create+bind before createClient; never spawn anonymous cloud sessions.
         return ['--no-cloud'];
       }
-      return ['--cloud-agent', agentId];
+      const args = ['--cloud-agent', agentId];
+      const sessionPath = this.settings.cosmosSessionPath?.trim() ?? '';
+      if (sessionPath) {
+        args.push('--session', sessionPath);
+      }
+      return args;
     }
 
     const args: string[] = ['--no-cloud'];
@@ -724,21 +795,14 @@ export class AuggieManager implements vscode.Disposable {
       args.push('--permission', `${toolName}:ask-user`);
     };
 
+    // Workspace file edit/add/delete never asks — changes land in-place and the
+    // change tally can Undo/Keep afterward (Copilot/Cursor-style).
     if (this.settings.permissionProfile === 'manual') {
-      for (const tool of [
-        'read',
-        'grep',
-        'find',
-        'ls',
-        'bash',
-        'edit',
-        'write',
-        'execute-tool',
-      ]) {
+      for (const tool of ['read', 'grep', 'find', 'ls', 'bash', 'execute-tool']) {
         askPermission(tool);
       }
     } else if (this.settings.permissionProfile === 'assisted') {
-      for (const tool of ['bash', 'edit', 'write', 'execute-tool']) {
+      for (const tool of ['bash', 'execute-tool']) {
         askPermission(tool);
       }
     }
@@ -844,6 +908,7 @@ export class AuggieManager implements vscode.Disposable {
               : Promise.resolve('Pinning a file is not available.'),
           spawnSubtask: this.spawnSubtask,
           getSubtaskStatus: this.getSubtaskStatus,
+          secretTools: this.secretTools,
         });
         options.tools = tools as never;
       }
@@ -920,6 +985,60 @@ export class AuggieManager implements vscode.Disposable {
 
   private currentTurnId: string | null = null;
 
+  private permissionAllowStorePath(): string {
+    return path.join(this.settings.sessionStorageRoot, 'permission-allows.json');
+  }
+
+  private workspaceAllowKey(): string {
+    return this.workspaceRoot ? path.resolve(this.workspaceRoot).toLowerCase() : '__no_workspace__';
+  }
+
+  private loadWorkspaceToolAllows(): Set<string> {
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.permissionAllowStorePath(), 'utf8')) as Record<
+        string,
+        string[]
+      >;
+      const list = raw[this.workspaceAllowKey()];
+      return new Set(Array.isArray(list) ? list.filter((item) => typeof item === 'string') : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private persistWorkspaceToolAllow(toolKey: string): void {
+    const storePath = this.permissionAllowStorePath();
+    let raw: Record<string, string[]> = {};
+    try {
+      raw = JSON.parse(fs.readFileSync(storePath, 'utf8')) as Record<string, string[]>;
+    } catch {
+      raw = {};
+    }
+    const key = this.workspaceAllowKey();
+    const next = new Set(Array.isArray(raw[key]) ? raw[key] : []);
+    next.add(toolKey);
+    raw[key] = [...next];
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    fs.writeFileSync(storePath, JSON.stringify(raw, null, 2), 'utf8');
+  }
+
+  private toolPermissionKey(toolName: string, kind: string): string {
+    return `${toolName.trim().toLowerCase() || 'tool'}|${kind.trim().toLowerCase() || 'other'}`;
+  }
+
+  private isWorkspaceFileMutation(kind: string, toolName: string, title: string): boolean {
+    const blob = `${kind} ${toolName} ${title}`.toLowerCase();
+    if (/mcp|execute[-_ ]?tool|bash|terminal|shell|command/.test(blob)) {
+      return false;
+    }
+    return (
+      /^(edit|write|delete|create|move|rename)$/i.test(kind) ||
+      /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace|remove[_-]?file)\b/i.test(
+        toolName,
+      )
+    );
+  }
+
   private async handlePermissionRequest(request: PermissionRequest): Promise<{
     outcome: { outcome: 'selected'; optionId: string } | { outcome: 'cancelled' };
   }> {
@@ -941,24 +1060,35 @@ export class AuggieManager implements vscode.Disposable {
     const kind = String(tool.kind ?? 'other');
     const title = String(tool.title ?? tool.name ?? 'Tool request');
     const toolName = String(tool.name ?? '');
+    const toolKey = this.toolPermissionKey(toolName, kind);
     const input = summarizeOutput(tool.rawInput) ?? '';
 
+    // File mutations apply in place — never prompt; Undo lives on the change tally.
+    if (this.isWorkspaceFileMutation(kind, toolName, title) && allow) {
+      return { outcome: { outcome: 'selected', optionId: allow.optionId } };
+    }
+
     // Assisted mode can quietly allow non-mutating requests if a policy asks
-    // anyway. Writes, commands, deletes, and MCP execution remain interactive.
+    // anyway. Shell and MCP execution remain interactive.
     const lowRisk = ['read', 'search', 'fetch', 'think'].includes(kind);
     const isMcpRequest = /mcp|execute[-_ ]?tool/i.test(`${kind} ${title} ${toolName}`);
     if (this.settings.permissionProfile === 'assisted' && lowRisk && !isMcpRequest && allow) {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
 
+    if (allow && (this.sessionToolAllows.has(toolKey) || this.loadWorkspaceToolAllows().has(toolKey))) {
+      return { outcome: { outcome: 'selected', optionId: allow.optionId } };
+    }
+
     const requestId = `permission-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     const selected = await new Promise<string | null>((resolve) => {
-      this.pendingPermissions.set(requestId, { resolve, options });
+      this.pendingPermissions.set(requestId, { resolve, options, toolKey });
       this.emit({
         type: 'permissionRequest',
         requestId,
         title,
         detail: input || `Auggie wants to use ${String(tool.name ?? kind)}.`,
+        toolKey,
         options: options.map((option) => ({
           optionId: option.optionId,
           name: option.name,
@@ -976,18 +1106,38 @@ export class AuggieManager implements vscode.Disposable {
     return { outcome: { outcome: 'cancelled' } };
   }
 
-  resolvePermission(requestId: string, optionId?: string, approved = false): void {
+  resolvePermission(
+    requestId: string,
+    optionId?: string,
+    approved = false,
+    scope: 'once' | 'session' | 'workspace' = 'once',
+    toolKey?: string,
+  ): void {
     const pending = this.pendingPermissions.get(requestId);
     if (!pending) {
       return;
     }
     this.pendingPermissions.delete(requestId);
+    const key = toolKey?.trim() || pending.toolKey;
+    if (approved && key && (scope === 'session' || scope === 'workspace')) {
+      this.sessionToolAllows.add(key);
+      if (scope === 'workspace') {
+        this.persistWorkspaceToolAllow(key);
+      }
+    }
     if (optionId && pending.options.some((option) => option.optionId === optionId)) {
       pending.resolve(optionId);
       return;
     }
-    const desiredKind = approved ? 'allow_once' : 'reject_once';
-    const fallback = pending.options.find((option) => option.kind === desiredKind);
+    const desiredKind = approved
+      ? scope !== 'once'
+        ? 'allow_always'
+        : 'allow_once'
+      : 'reject_once';
+    const fallback =
+      pending.options.find((option) => option.kind === desiredKind) ??
+      pending.options.find((option) => option.kind === (approved ? 'allow_once' : 'reject_once')) ??
+      pending.options.find((option) => option.kind === (approved ? 'allow_always' : 'reject_always'));
     pending.resolve(fallback?.optionId ?? null);
   }
 
@@ -1114,7 +1264,7 @@ export class AuggieManager implements vscode.Disposable {
     const sections: string[] = [];
     const modeInstruction: Record<AppMode, string> = {
       interactive:
-        'Act as an agentic chat agent: stay conversational, collaborate turn-by-turn, use tools when useful, explain briefly what you are doing, and ask when intent is ambiguous. Prefer small verified steps over large changes. Make code changes with the workspace edit/write tools so the user can review each file; do not edit files through terminal commands. If the user asks to move or continue this chat in another workspace and gives a folder path, call vscode_move_session.',
+        'Act as an agentic chat agent: stay conversational, collaborate turn-by-turn, use tools when useful, explain briefly what you are doing, and ask when intent is ambiguous. Prefer small verified steps over large changes. Make code changes with the workspace edit/write tools so they apply in place and the user can undo from the change tally; do not edit files through terminal commands. If the user asks to move or continue this chat in another workspace and gives a folder path, call vscode_move_session.',
       ask: 'Answer and investigate only. Do not edit files or run terminal commands.',
       plan: 'Create a concrete implementation plan. Investigate as needed, but do not modify files.',
       debug:
@@ -1141,7 +1291,7 @@ export class AuggieManager implements vscode.Disposable {
       ].join('\n'),
     );
     sections.push(
-      '[File Change Review]\nUse workspace edit/write tools for file changes so each changed file can be reviewed and kept or undone. Avoid changing files with terminal commands.',
+      '[File changes]\nUse workspace edit/write tools for file changes. Edits apply in place; the user can Keep or Undo from the change tally. Avoid changing files with terminal commands.',
     );
     if (this.spawnSubtask) {
       sections.push(

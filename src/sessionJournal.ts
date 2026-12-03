@@ -107,6 +107,8 @@ export class SessionJournal {
   private customTitle = 'New chat';
   private lastModelLabel?: string;
   private lastEffort?: string;
+  /** True once the session folder exists on disk. Blank chats stay ephemeral until first content. */
+  private materialized = false;
 
   constructor(
     storageRoot: string,
@@ -120,6 +122,7 @@ export class SessionJournal {
     }
     this.directory = directory;
     if (existingId && fs.existsSync(this.directory)) {
+      this.materialized = true;
       this.id = path.basename(this.directory);
       const meta = readMeta(this.directory);
       this.startedAt = meta?.startedAt ?? new Date().toISOString();
@@ -148,14 +151,7 @@ export class SessionJournal {
     }
     this.id = path.basename(this.directory);
     this.startedAt = new Date().toISOString();
-    fs.mkdirSync(this.directory, { recursive: true });
-    fs.writeFileSync(
-      path.join(this.directory, 'events.csv'),
-      'timestamp,type,title,detail,path\n',
-      'utf8',
-    );
-    this.queueEvent('session_start', 'Session started', workspaceRoot ?? 'No workspace');
-    this.persistMeta();
+    // Defer mkdir / meta until the first real message so blank "New chat" tabs leave no history junk.
   }
 
   rename(title: string): string | false {
@@ -165,6 +161,7 @@ export class SessionJournal {
     }
     this.customTitle = next;
     this.titleLocked = true;
+    this.ensureMaterialized();
     this.persistMeta();
     return next;
   }
@@ -173,13 +170,87 @@ export class SessionJournal {
     await this.writeQueue;
   }
 
+  /** True when the chat has no user turns yet (safe to throw away). */
+  isEmpty(): boolean {
+    return !this.messages.some((message) => message.role === 'user' && message.text.trim());
+  }
+
+  /** Drop an unused blank session from disk (and skip creating one if never written). */
+  async discardIfEmpty(): Promise<boolean> {
+    if (!this.isEmpty()) {
+      return false;
+    }
+    await this.flush();
+    if (this.materialized && fs.existsSync(this.directory)) {
+      try {
+        fs.rmSync(this.directory, { recursive: true, force: true });
+      } catch {
+        return false;
+      }
+    }
+    this.materialized = false;
+    return true;
+  }
+
   recordLastRoute(modelLabel: string, effort?: string): void {
     this.lastModelLabel = modelLabel.trim() || this.lastModelLabel;
     this.lastEffort = effort?.trim() || this.lastEffort;
-    this.persistMeta();
+    // Don't materialize blank chats just because Auto recorded a route.
+    if (this.materialized || !this.isEmpty()) {
+      this.ensureMaterialized();
+      this.persistMeta();
+    }
   }
 
-  static list(storageRoot: string): SavedSession[] {
+  static directoryHasUserContent(directory: string): boolean {
+    const transcriptPath = path.join(directory, 'transcript.md');
+    if (!fs.existsSync(transcriptPath)) {
+      return false;
+    }
+    try {
+      const text = fs.readFileSync(transcriptPath, 'utf8');
+      return /## User · /.test(text);
+    } catch {
+      return false;
+    }
+  }
+
+  /** Remove blank "New chat" folders that were never used. Keeps `keepIds` (e.g. the open tab). */
+  static pruneEmpty(storageRoot: string, keepIds: Iterable<string> = []): number {
+    const keep = new Set([...keepIds].map((id) => id.trim()).filter(Boolean));
+    const root = path.join(storageRoot, 'sessions');
+    if (!fs.existsSync(root)) {
+      return 0;
+    }
+    let removed = 0;
+    for (const name of fs.readdirSync(root)) {
+      if (keep.has(name)) {
+        continue;
+      }
+      const directory = path.join(root, name);
+      try {
+        if (!fs.statSync(directory).isDirectory()) {
+          continue;
+        }
+        if (SessionJournal.directoryHasUserContent(directory)) {
+          continue;
+        }
+        const meta = readMeta(directory);
+        // Keep renamed empties only if the user locked a custom title — still no content, drop them.
+        if (meta?.titleLocked && meta.title && meta.title !== 'New chat') {
+          // User named it on purpose before chatting; keep the stub.
+          continue;
+        }
+        fs.rmSync(directory, { recursive: true, force: true });
+        removed += 1;
+      } catch {
+        // Best effort cleanup.
+      }
+    }
+    return removed;
+  }
+
+  static list(storageRoot: string, options?: { includeEmpty?: boolean }): SavedSession[] {
     const root = path.join(storageRoot, 'sessions');
     if (!fs.existsSync(root)) {
       return [];
@@ -190,15 +261,19 @@ export class SessionJournal {
       if (!fs.statSync(directory).isDirectory()) {
         continue;
       }
+      const hasUser = SessionJournal.directoryHasUserContent(directory);
+      if (!options?.includeEmpty && !hasUser) {
+        continue;
+      }
       const meta = readMeta(directory);
       if (meta) {
         sessions.push(meta);
         continue;
       }
-      const transcriptPath = path.join(directory, 'transcript.md');
-      if (!fs.existsSync(transcriptPath)) {
+      if (!hasUser) {
         continue;
       }
+      const transcriptPath = path.join(directory, 'transcript.md');
       const text = fs.readFileSync(transcriptPath, 'utf8');
       const titleMatch = /## User · [^\n]+\n\n(?:_Mode:[^\n]*_\n\n)?([^\n]+)/.exec(text);
       const stat = fs.statSync(transcriptPath);
@@ -286,6 +361,7 @@ export class SessionJournal {
     const timestamp = new Date().toISOString();
     this.messages.push({ timestamp, role: 'user', text });
     this.setPinned(attachments);
+    this.ensureMaterialized();
     this.queueEvent('user_message', `User (${mode})`, text);
     this.persistMeta();
     this.queueWrite(async () => {
@@ -303,6 +379,7 @@ export class SessionJournal {
     }
     const timestamp = new Date().toISOString();
     this.messages.push({ timestamp, role: 'assistant', text });
+    this.ensureMaterialized();
     this.queueEvent('assistant_message', 'Assistant', text);
     this.persistMeta();
     this.queueWrite(async () => {
@@ -315,8 +392,13 @@ export class SessionJournal {
   }
 
   logTool(tool: Omit<JournalTool, 'timestamp'>): void {
+    if (this.isEmpty() && !this.materialized) {
+      // Ignore tool noise on a blank chat that never received a user turn.
+      return;
+    }
     const item: JournalTool = { timestamp: new Date().toISOString(), ...tool };
     this.tools.push(item);
+    this.ensureMaterialized();
     this.queueEvent(
       'tool',
       `${item.title} [${item.status}]`,
@@ -347,10 +429,13 @@ export class SessionJournal {
       checkpointed: this.usage.checkpointed || percent >= 80,
       source,
     };
-    this.persistMeta();
-    this.queueEvent('context_usage', `${percent}% context used`, `${safeUsed}/${safeSize}`);
-    if (percent >= 80) {
-      this.queueWrite(() => this.writeContinuity());
+    if (this.materialized || !this.isEmpty()) {
+      this.ensureMaterialized();
+      this.persistMeta();
+      this.queueEvent('context_usage', `${percent}% context used`, `${safeUsed}/${safeSize}`);
+      if (percent >= 80) {
+        this.queueWrite(() => this.writeContinuity());
+      }
     }
     return this.contextUsage();
   }
@@ -403,7 +488,24 @@ export class SessionJournal {
       .map((message) => ({ role: message.role, text: message.text }));
   }
 
+  private ensureMaterialized(): void {
+    if (this.materialized) {
+      return;
+    }
+    fs.mkdirSync(this.directory, { recursive: true });
+    fs.writeFileSync(
+      path.join(this.directory, 'events.csv'),
+      'timestamp,type,title,detail,path\n',
+      'utf8',
+    );
+    this.materialized = true;
+    this.queueEvent('session_start', 'Session started', this.workspaceRoot ?? 'No workspace');
+  }
+
   private persistMeta(): void {
+    if (!this.materialized) {
+      return;
+    }
     const firstUser = this.messages.find((message) => message.role === 'user' && message.text.trim());
     const derived = firstUser
       ? firstUser.text.replace(/\s+/g, ' ').trim().slice(0, 80)

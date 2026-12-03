@@ -147,12 +147,24 @@ export interface SavedSession {
   contextSource?: ContextUsage['source'];
 }
 
+export interface AgentDiffPreviewLine {
+  kind: 'added' | 'removed' | 'context';
+  text: string;
+  /** 1-based line number in the after (or before for deletions) file when known. */
+  line?: number;
+}
+
 export interface AgentFileChange {
   id: string;
   path: string;
   label: string;
   kind: 'added' | 'modified' | 'deleted';
+  /** pending = applied on disk, not yet acknowledged; kept = confirmed; reverted = rolled back. */
   status: 'pending' | 'kept' | 'reverted';
+  additions?: number;
+  deletions?: number;
+  /** Local diff snippet for in-chat preview — never from the model / no extra credits. */
+  previewLines?: AgentDiffPreviewLine[];
 }
 
 export interface AgentChangeReview {
@@ -161,6 +173,8 @@ export interface AgentChangeReview {
   files: AgentFileChange[];
   subtaskId?: string;
   subtaskTitle?: string;
+  /** True while the turn is still streaming; Keep/Undo are not available yet. */
+  provisional?: boolean;
 }
 
 export interface ModelCreditBreakdown {
@@ -258,6 +272,38 @@ export interface PermissionOptionView {
   kind: 'allow_once' | 'allow_always' | 'reject_once' | 'reject_always' | string;
 }
 
+export interface SecretFieldView {
+  name: string;
+  label: string;
+  kind: 'text' | 'password' | 'username' | 'host' | 'port' | 'database' | 'token';
+  required?: boolean;
+  /** Prefill for non-secret fields only. */
+  value?: string;
+}
+
+export interface SecretEntryView {
+  id: string;
+  key: string;
+  label: string;
+  kind: 'credential' | 'connection';
+  source?: string;
+  publicFields: Record<string, string>;
+  secretFields: string[];
+  hasSecrets: boolean;
+  updatedAt: string;
+}
+
+export interface IdeConnectionView {
+  id: string;
+  label: string;
+  source: string;
+  host: string;
+  port: string;
+  database: string;
+  username: string;
+  hasUsername: boolean;
+}
+
 /** Messages sent FROM Webview TO Extension Host */
 export type WebviewToExtensionMessage =
   | { type: 'ready' }
@@ -279,6 +325,7 @@ export type WebviewToExtensionMessage =
   | { type: 'undoAgentTurn'; reviewId: string }
   | { type: 'cancelPrompt' }
   | { type: 'newChat' }
+  | { type: 'discardEmptySession'; sessionId?: string }
   | { type: 'setModel'; model: ModelId }
   | { type: 'setThinkingEffort'; effort: ThinkingEffort }
   | { type: 'setAppMode'; mode: AppMode }
@@ -301,7 +348,34 @@ export type WebviewToExtensionMessage =
       requestId: string;
       optionId?: string;
       approved: boolean;
+      /** Copilot-style remember scope for similar tool calls. */
+      scope?: 'once' | 'session' | 'workspace';
+      toolKey?: string;
     }
+  | {
+      type: 'secretResponse';
+      requestId: string;
+      cancelled?: boolean;
+      /** Field values from the secure form — never re-echoed to the webview. */
+      values?: Record<string, string>;
+      connectionId?: string;
+      key?: string;
+      label?: string;
+    }
+  | { type: 'listSecrets' }
+  | {
+      type: 'saveSecret';
+      key: string;
+      label?: string;
+      kind?: 'credential' | 'connection';
+      publicFields?: Record<string, string>;
+      secretFields: Record<string, string>;
+      id?: string;
+    }
+  | { type: 'deleteSecret'; id: string }
+  | { type: 'deleteAllSecrets' }
+  | { type: 'revealSecret'; id: string; field: string; requestId: string }
+  | { type: 'hideSecret'; requestId: string }
   | { type: 'refreshMcp' }
   | { type: 'openCosmos'; path?: string }
   | { type: 'openCosmosConnectors' }
@@ -337,6 +411,7 @@ export type WebviewToExtensionMessage =
   | { type: 'commentOnScreen' }
   | { type: 'deleteSession'; sessionId: string }
   | { type: 'deleteSessions'; sessionIds: string[] }
+  | { type: 'pruneEmptySessions' }
   | { type: 'duplicateSession'; sessionId: string }
   | { type: 'renameSession'; sessionId: string; title: string }
   | { type: 'copySessionTranscript'; sessionId: string }
@@ -395,6 +470,8 @@ export type ExtensionToWebviewMessage =
       agentChanges: AgentChangeReview[];
       backgroundTasks: BackgroundSubtaskSummary[];
       autoSettings: AutoSettings;
+      secrets: SecretEntryView[];
+      ideConnections: IdeConnectionView[];
     }
   | { type: 'activeFileChanged'; activeFile: ActiveFileInfo | null }
   | { type: 'workspacesUpdated'; workspaceRoot: string | null; extraWorkspaces: string[] }
@@ -408,7 +485,12 @@ export type ExtensionToWebviewMessage =
   | { type: 'cosmosUpdated'; cosmos: CosmosSnapshot }
   | { type: 'sessionUpdated'; session: ChatSessionInfo }
   | { type: 'sessionsUpdated'; sessions: SavedSession[] }
-  | { type: 'sessionHistory'; messages: Array<{ role: 'user' | 'assistant'; text: string }> }
+  | {
+      type: 'sessionHistory';
+      messages: Array<{ role: 'user' | 'assistant'; text: string }>;
+      /** When set, webview ignores the payload if the user already switched away. */
+      sessionId?: string;
+    }
   | { type: 'notice'; message: string }
   | { type: 'showStatusCard' }
   | { type: 'userEcho'; text: string }
@@ -439,6 +521,26 @@ export type ExtensionToWebviewMessage =
       title: string;
       detail: string;
       options: PermissionOptionView[];
+      toolKey?: string;
+    }
+  | {
+      type: 'secretRequest';
+      requestId: string;
+      title: string;
+      detail?: string;
+      keyHint?: string;
+      fields: SecretFieldView[];
+      connections?: IdeConnectionView[];
+      mode: 'collect' | 'update';
+      existingId?: string;
+    }
+  | { type: 'secretsUpdated'; secrets: SecretEntryView[]; ideConnections: IdeConnectionView[] }
+  | {
+      type: 'secretRevealed';
+      requestId: string;
+      id: string;
+      field: string;
+      value: string;
     }
   | ({ type: 'turnEnd'; turnId: string } & TurnModelRoute)
   | {
@@ -449,6 +551,11 @@ export type ExtensionToWebviewMessage =
       unit: string;
     }
   | { type: 'agentChangesReady'; review: AgentChangeReview }
+  | {
+      type: 'agentChangeProgress';
+      turnId: string;
+      review: AgentChangeReview;
+    }
   | {
       type: 'agentChangeStatus';
       reviewId: string;
