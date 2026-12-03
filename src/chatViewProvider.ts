@@ -44,7 +44,12 @@ import {
   uploadCosmosFile,
 } from './cosmosCatalog';
 import { inferContextWindow } from './auggieManager';
-import { getCosmosConnectorsUrl, getCosmosHomeUrl, listConfiguredMcpServers } from './mcpStatus';
+import {
+  getCosmosConnectorsUrl,
+  getCosmosHomeUrl,
+  getCosmosSessionUrl,
+  listConfiguredMcpServers,
+} from './mcpStatus';
 import {
   ensureDefaultModel,
   refreshModelCatalog,
@@ -621,21 +626,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.pushInitState();
       this.consumeHandoff();
       this.bootstrapped = true;
-      // Start ACP/indexing in the background so the webview becomes usable
-      // immediately. sendPrompt() also awaits this if the user types quickly.
-      // Skip bare `--cloud` when Cosmos has no open agent — that spawns empty
-      // website sessions on every reload.
-      if (this.cloudMode && !this.cosmosAgentId.trim()) {
-        this.post({
-          type: 'clientStatus',
-          ready: false,
-          message: 'Open a Cosmos chat from History or start a new one.',
-        });
-      } else {
+      // Local ACP only. Cosmos surface opens the website — never start --cloud.
+      if (this.surface === 'local') {
         void this.manager.ensureClient();
       }
       void this.refreshUsage(false);
       void this.refreshCosmos();
+      if (this.surface === 'cosmos') {
+        void this.openCosmosWeb(this.cosmosAgentId || undefined);
+      }
     } finally {
       this.bootstrapping = false;
     }
@@ -763,10 +762,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
           });
           break;
         }
-        let attachments = msg.attachments ?? [];
         if (this.surface === 'cosmos') {
-          attachments = await this.uploadExplicitAttachments(attachments);
+          this.post({
+            type: 'notice',
+            message:
+              'Cosmos chat runs in the Cosmos web app. Use Open Cosmos, or Push to Cosmos from Local to create one session.',
+          });
+          await this.openCosmosWeb(this.cosmosAgentId || undefined);
+          break;
         }
+        let attachments = msg.attachments ?? [];
         const cfg = getConfig();
         const includeActiveFile =
           typeof msg.includeActiveFile === 'boolean'
@@ -903,9 +908,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       case 'newChat':
         this.currentChatAuggieId = null;
         this.usage = this.ledgerSummary(null);
-        this.cosmosAgentId = '';
-        await this.saveChatConfig('cosmosAgentId', '');
-        this.syncRuntime();
+        if (this.surface === 'cosmos') {
+          this.cosmosAgentId = '';
+          await this.saveChatConfig('cosmosAgentId', '');
+          this.syncRuntime();
+          await this.openCosmosWeb();
+          await this.pushInitState();
+          break;
+        }
         if (this.auth.phase === 'ok') {
           await this.manager.newSession();
         }
@@ -1106,9 +1116,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.cosmosAgentId = msg.agentId;
         await this.saveChatConfig('cosmosAgentId', msg.agentId);
         this.syncRuntime();
-        if (this.cloudMode && this.auth.phase === 'ok') {
-          await this.manager.restart();
-        }
+        await this.openCosmosWeb(msg.agentId || undefined);
         await this.pushInitState();
         break;
 
@@ -1242,11 +1250,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
 
       case 'openCosmos': {
-        const base = getConfig().cosmosBaseUrl;
-        const url = msg.path
-          ? `${getCosmosHomeUrl(base)}${msg.path.startsWith('/') ? msg.path : `/${msg.path}`}`
-          : getCosmosHomeUrl(base);
-        await vscode.env.openExternal(vscode.Uri.parse(url));
+        if (msg.path) {
+          const base = getConfig().cosmosBaseUrl;
+          const url = `${getCosmosHomeUrl(base)}${msg.path.startsWith('/') ? msg.path : `/${msg.path}`}`;
+          try {
+            await vscode.commands.executeCommand('simpleBrowser.show', url);
+          } catch {
+            await vscode.env.openExternal(vscode.Uri.parse(url));
+          }
+        } else {
+          await this.openCosmosWeb(this.cosmosAgentId || undefined);
+        }
         break;
       }
 
@@ -1600,8 +1614,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return uploaded;
   }
 
-  private async withCosmosUpload(attachment: ContextAttachment): Promise<ContextAttachment> {
-    if (this.surface !== 'cosmos' || attachment.remotePath || attachment.type === 'selection') {
+  private async withCosmosUpload(
+    attachment: ContextAttachment,
+    options?: { force?: boolean },
+  ): Promise<ContextAttachment> {
+    if (
+      (!options?.force && this.surface !== 'cosmos') ||
+      attachment.remotePath ||
+      attachment.type === 'selection'
+    ) {
       return attachment;
     }
     try {
@@ -1807,8 +1828,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   }
 
   async openCosmos(): Promise<void> {
-    const url = getCosmosHomeUrl(getConfig().cosmosBaseUrl);
-    await vscode.env.openExternal(vscode.Uri.parse(url));
+    await this.openCosmosWeb(this.cosmosAgentId || undefined);
   }
 
   async openCosmosConnectors(): Promise<void> {
@@ -2617,36 +2637,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       stateMdHint: stateHint,
     });
 
-    if (isAutoSelection(this.model) && this.surface === 'cosmos' && this.cloudMode) {
-      // Prefer live switch; if the resolved model is unavailable on Cosmos, keep a concrete catalog id.
-      const stillListed = this.models.some((model) => model.id === route.modelId);
-      if (!stillListed) {
-        const fallbackId = this.resolveRuntimeModel(this.model, this.runtimeModel);
-        if (!fallbackId || isAutoSelection(fallbackId)) {
-          return {
-            modelId: '',
-            modelLabel: 'Auto blocked',
-            provider: 'Provider not listed',
-            routeReason: 'No concrete model available for Cosmos Auto routing.',
-            effort: route.effort ?? this.thinkingEffort,
-            autoMode: parseAutoMode(this.model),
-            role: route.role,
-            blocked: true,
-          };
-        }
-        const fallback = this.models.find((model) => model.id === fallbackId);
-        route = {
-          modelId: fallbackId,
-          modelLabel: fallback?.label ?? 'Cosmos Default',
-          provider: fallback?.provider ?? 'Cosmos',
-          routeReason: 'Cosmos Default · client Auto catalog miss',
-          effort: route.effort ?? this.thinkingEffort,
-          autoMode: parseAutoMode(this.model),
-          role: route.role,
-        };
-      }
-    }
-
     if (!route.blocked && route.modelId) {
       this.runtimeModel = route.modelId;
     }
@@ -3384,38 +3374,39 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
 
   private async showSurface(surface: 'local' | 'cosmos'): Promise<void> {
     this.surface = surface;
-    const wasCloud = this.cloudMode;
     this.cloudMode = surface === 'cosmos';
     this.pendingCosmos = false;
     await this.saveChatConfig('cloudMode', this.cloudMode);
-    if (surface === 'local') {
-      // Leaving Cosmos — drop the bound cloud agent so Local starts a clean chat.
-      this.cosmosAgentId = '';
-      await this.saveChatConfig('cosmosAgentId', '');
-    }
-    // Keep the user's Private toggle across Local↔Cosmos switches.
+    // Keep the user's Private toggle / last session id across Local↔Cosmos switches.
     this.syncRuntime();
     // Clear the visible transcript so the other surface's chat does not carry over.
     this.post({ type: 'sessionHistory', messages: [] });
-    if (this.auth.phase === 'ok' && wasCloud !== this.cloudMode) {
-      if (surface === 'cosmos' && !this.cosmosAgentId.trim()) {
-        // Bare `--cloud` on restart creates empty website sessions titled "starting".
-        // Stay disconnected until History open or the first message.
-        await this.manager.disconnect(
-          'Open a Cosmos chat from History or start a new one.',
-        );
-      } else {
-        await this.manager.restart();
-      }
-    }
+    // Never restart ACP with --cloud. Cosmos is the website; Local keeps --no-cloud.
     if (surface === 'cosmos') {
       void this.refreshCosmos();
+      await this.openCosmosWeb(this.cosmosAgentId || undefined);
+    } else if (this.auth.phase === 'ok') {
+      void this.manager.ensureClient();
     }
     await this.pushInitState();
   }
 
   private async setCloudStreaming(enabled: boolean): Promise<void> {
+    // Legacy "Show in Cosmos" toggle → open the Cosmos web surface (no ACP stream).
     await this.showSurface(enabled ? 'cosmos' : 'local');
+  }
+
+  /** Open Cosmos home or a specific session in Simple Browser (fallback: system browser). */
+  private async openCosmosWeb(agentId?: string): Promise<void> {
+    const cfg = getConfig();
+    const url = agentId?.trim()
+      ? getCosmosSessionUrl(cfg.cosmosBaseUrl, agentId.trim())
+      : getCosmosHomeUrl(cfg.cosmosBaseUrl);
+    try {
+      await vscode.commands.executeCommand('simpleBrowser.show', url);
+    } catch {
+      await vscode.env.openExternal(vscode.Uri.parse(url));
+    }
   }
 
   private async applySurface(cosmos: boolean): Promise<void> {
@@ -3742,9 +3733,6 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     this.cosmosFolder = folder;
     await this.saveChatConfig('cosmosFolder', folder);
     this.syncRuntime();
-    if (this.cloudMode && this.auth.phase === 'ok') {
-      await this.manager.restart();
-    }
     await this.pushInitState();
   }
 
@@ -3773,66 +3761,92 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     const cfg = getConfig();
     const savedTranscript = (await this.transcriptForSession(sessionId)).trim();
     const transcript = (savedTranscript || (await this.manager.readTranscript())).trim().slice(-8000);
-    this.surface = 'cosmos';
-    this.cloudMode = true;
-    await this.saveChatConfig('cloudMode', true);
     if (this.experts.length === 0 || this.projects.length === 0) {
       await this.refreshCosmos();
     }
     const expert = this.chosenExpert();
+    if (!expert) {
+      this.post({
+        type: 'error',
+        message: 'Pick a Cosmos expert before pushing. Cosmos chat runs on the website, not via local ACP.',
+      });
+      return;
+    }
     let environment = this.environments.find((item) => item.id === this.cosmosEnvironmentId);
     if (!environment) {
       environment = (await getDefaultCosmosEnvironment(cfg.auggiePath)) ?? undefined;
     }
     const project = this.projects.find((item) => item.id === this.cosmosProjectId);
-    let detail = 'This chat is now streaming to Cosmos.';
-    if (expert) {
-      const created = await createCosmosSession({
-        auggiePath: cfg.auggiePath,
-        cwd: this.manager.workspaceRoot ?? undefined,
-        expertId: expert.id,
-        name: project?.name || (this.cosmosPrivate ? 'Auggie private chat' : 'Auggie chat'),
-        message: [
-          this.cosmosPrivate
-            ? 'This session is private to me.'
-            : 'This session may use shared team context.',
-          project ? `Cosmos file location: ${project.name}.` : 'No Cosmos file location is selected.',
-          environment
-            ? `Use the Cosmos environment: ${environment.name} (${environment.kind}).`
-            : 'Use the account default Cosmos environment.',
-          transcript ? `Conversation so far:\n${transcript}` : 'Continue from this new Cosmos chat.',
-        ].join('\n\n'),
-        environmentKind: environment?.kind,
-        environmentId: environment?.id,
-      });
-      detail = created.detail;
-      if (created.agentId) {
-        this.cosmosAgentId = created.agentId;
-        await this.saveChatConfig('cosmosAgentId', created.agentId);
-        if (project) {
-          const attached = await attachAgentToProject({
-            auggiePath: cfg.auggiePath,
-            projectId: project.id,
-            agentId: created.agentId,
-          });
-          detail = attached
-            ? `${created.detail} Filed under ${project.name}.`
-            : `${created.detail} Could not file it under ${project.name}.`;
-        }
+
+    const uploadedPaths: string[] = [];
+    for (const attachment of this.lastUserAttachments) {
+      if (attachment.type === 'selection') {
+        continue;
       }
-    } else {
-      detail = 'No Cosmos expert is available. This chat is streaming with --cloud only.';
+      try {
+        const published = await this.withCosmosUpload({ ...attachment }, { force: true });
+        if (published.remotePath) {
+          uploadedPaths.push(published.remotePath);
+        }
+      } catch {
+        // Continue push even if one file fails.
+      }
     }
-    if (transcript) {
-      this.manager.importContinuity(`[Pushed from local chat]\n${transcript}`);
+
+    const created = await createCosmosSession({
+      auggiePath: cfg.auggiePath,
+      cwd: this.manager.workspaceRoot ?? undefined,
+      expertId: expert.id,
+      name: project?.name || (this.cosmosPrivate ? 'Auggie private chat' : 'Auggie chat'),
+      spaceId: project?.id,
+      message: [
+        this.cosmosPrivate
+          ? 'This session is private to me.'
+          : 'This session may use shared team context.',
+        project ? `Cosmos file location: ${project.name}.` : 'No Cosmos file location is selected.',
+        environment
+          ? `Use the Cosmos environment: ${environment.name} (${environment.kind}).`
+          : 'Use the account default Cosmos environment.',
+        uploadedPaths.length
+          ? `Files already uploaded to the Cosmos workspace:\n${uploadedPaths.map((p) => `- ${p}`).join('\n')}`
+          : '',
+        transcript ? `Conversation so far:\n${transcript}` : 'Continue from this new Cosmos chat.',
+      ]
+        .filter(Boolean)
+        .join('\n\n'),
+      environmentKind: environment?.kind,
+      environmentId: environment?.id,
+    });
+
+    if (!created.agentId) {
+      this.post({
+        type: 'error',
+        message: created.detail || 'Could not create a Cosmos session. Staying on Local.',
+      });
+      return;
+    }
+
+    this.cosmosAgentId = created.agentId;
+    await this.saveChatConfig('cosmosAgentId', created.agentId);
+    let detail = created.detail;
+    if (project) {
+      const attached = await attachAgentToProject({
+        auggiePath: cfg.auggiePath,
+        projectId: project.id,
+        agentId: created.agentId,
+      });
+      detail = attached
+        ? `${created.detail} Filed under ${project.name}.`
+        : `${created.detail} Could not file it under ${project.name}.`;
     }
     this.cosmosStatus = detail;
+    this.surface = 'cosmos';
+    this.cloudMode = true;
+    await this.saveChatConfig('cloudMode', true);
     this.syncRuntime();
-    if (this.auth.phase === 'ok') {
-      await this.manager.restart();
-    }
     this.post({ type: 'notice', message: detail });
     await this.refreshCosmos();
+    await this.openCosmosWeb(created.agentId);
     await this.pushInitState();
   }
 
@@ -3861,22 +3875,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       await this.saveChatConfig('cosmosExpertId', advisor.id);
     }
     await this.showSurface('cosmos');
-    const missing = this.integrations
-      .filter((item) => /not connected|not installed/i.test(item.status))
-      .map((item) => item.id)
-      .slice(0, 8);
-    const prompt = [
-      'Set up a web agent for the workspace I have open.',
-      'A web agent is a Cosmos session: an expert, a cloud environment, and a Cosmos file location.',
-      missing.length
-        ? `These integrations are not ready yet: ${missing.join(', ')}.`
-        : 'Check which integrations are still missing.',
-      'Create a cloud environment I can select in this sidebar, then tell me the environment name and which file location to use.',
-      'Ask me before connecting anything that needs a browser sign-in.',
-    ].join(' ');
-    this.post({ type: 'userEcho', text: prompt });
-    await this.manager.sendPrompt(prompt, []);
-    this.post({ type: 'notice', message: 'Cosmos Advisor is setting up a web agent.' });
+    this.post({
+      type: 'notice',
+      message:
+        'Opened Cosmos. Use Cosmos Advisor in the web app to set up an expert, environment, and file location.',
+    });
   }
 
   private async deleteSessions(sessionIds: string[]): Promise<void> {
@@ -4189,35 +4192,15 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.saveChatConfig('cloudMode', true);
     await this.saveChatConfig('cosmosAgentId', agentId);
     this.syncRuntime();
-    const cfg = getConfig();
     const agentName = this.agents.find((agent) => agent.id === agentId)?.name || 'Cosmos chat';
-    this.post({ type: 'notice', message: `Opening “${agentName}”…` });
-    const synced = await syncCosmosSession({
-      auggiePath: cfg.auggiePath,
-      cwd: this.manager.workspaceRoot ?? undefined,
-      agentId,
-    });
-    const messages = parseCosmosTranscript(synced.text);
-    if (messages.length) {
-      this.post({ type: 'sessionHistory', messages });
-    } else {
-      this.post({ type: 'sessionHistory', messages: [] });
-    }
-    if (synced.text) {
-      this.manager.importContinuity(`[Opened Cosmos ${agentId}]\n${synced.text}`);
-    }
-    this.cosmosStatus = synced.detail;
-    if (this.auth.phase === 'ok') {
-      await this.manager.restart();
-    }
+    this.cosmosStatus = `Opening “${agentName}” in Cosmos…`;
+    this.post({ type: 'sessionHistory', messages: [] });
     await this.openView();
+    await this.openCosmosWeb(agentId);
     await this.pushInitState();
-    void this.refreshContextMeter();
     this.post({
       type: 'notice',
-      message: messages.length
-        ? `Opened “${agentName}”.`
-        : `Opened “${agentName}”. ${synced.detail}`,
+      message: `Opened “${agentName}” in the Cosmos web app.`,
     });
   }
 
@@ -4238,18 +4221,24 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     });
     this.surface = 'local';
     this.cloudMode = false;
-    this.cosmosAgentId = '';
     await this.saveChatConfig('cloudMode', false);
-    await this.saveChatConfig('cosmosAgentId', '');
+    // Keep cosmosAgentId so Push/Open can return to that web session.
     if (synced.text) {
       this.manager.importContinuity(`[Brought from Cosmos ${id}]\n${synced.text}`);
+      const messages = parseCosmosTranscript(synced.text);
+      if (messages.length) {
+        this.post({ type: 'sessionHistory', messages });
+      }
     }
     this.cosmosStatus = synced.detail;
     this.syncRuntime();
     if (this.auth.phase === 'ok') {
-      await this.manager.restart();
+      void this.manager.ensureClient();
     }
-    this.post({ type: 'notice', message: synced.detail });
+    this.post({
+      type: 'notice',
+      message: synced.detail || 'Copied Cosmos transcript notes into Local.',
+    });
     await this.pushInitState();
   }
 

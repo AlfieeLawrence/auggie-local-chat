@@ -458,6 +458,7 @@ function mountChat(): void {
 
   // Composer
   const composer = el('div', 'composer');
+  composer.id = 'composer';
   const promptMenu = el('div', 'prompt-menu');
   promptMenu.id = 'prompt-menu';
   const enableDropTarget = (target: HTMLElement) => {
@@ -778,19 +779,22 @@ function renderModelMenu(): void {
     return;
   }
   const models = availableModels();
-  const signature = JSON.stringify([AUTO_MODEL_OPTIONS, models, state.model]);
+  const showAuto = state.surface === 'local';
+  const signature = JSON.stringify([showAuto ? AUTO_MODEL_OPTIONS : [], models, state.model, state.surface]);
   if (select.dataset.optionsSignature !== signature) {
     select.replaceChildren();
-    const autoGroup = document.createElement('optgroup');
-    autoGroup.label = 'Auto routing';
-    for (const model of AUTO_MODEL_OPTIONS) {
-      const option = document.createElement('option');
-      option.value = model.id;
-      option.textContent = model.label;
-      option.title = model.bestFor ?? model.label;
-      autoGroup.appendChild(option);
+    if (showAuto) {
+      const autoGroup = document.createElement('optgroup');
+      autoGroup.label = 'Auto routing';
+      for (const model of AUTO_MODEL_OPTIONS) {
+        const option = document.createElement('option');
+        option.value = model.id;
+        option.textContent = model.label;
+        option.title = model.bestFor ?? model.label;
+        autoGroup.appendChild(option);
+      }
+      select.appendChild(autoGroup);
     }
-    select.appendChild(autoGroup);
     const fixedGroup = document.createElement('optgroup');
     fixedGroup.label = 'Fixed models';
     for (const model of models) {
@@ -805,7 +809,7 @@ function renderModelMenu(): void {
   }
   select.value = state.model;
   select.title = isAutoModelId(state.model)
-    ? 'Auto picks a model from your account catalog for each reply.'
+    ? 'Auto picks a model from your account catalog for each reply (Local only).'
     : 'Choose a model available to your account.';
 }
 
@@ -1525,9 +1529,6 @@ function renderStatus(): void {
   advanced.appendChild(el('div', 'settings-label', 'ADVANCED'));
   const toggles = el('div', 'settings-value-row wrap');
   toggles.append(
-    makeToggle('Show in Cosmos', state.cloudMode, (enabled) =>
-      post({ type: 'setCloudMode', enabled }),
-    ),
     makeToggle('MCP tool search', state.enableToolSearch, (enabled) =>
       post({ type: 'setEnableToolSearch', enabled }),
     ),
@@ -1632,6 +1633,18 @@ function renderChips(): void {
   chips.append(addFile, addFolder);
 }
 
+function setCosmosComposerVisible(visible: boolean): void {
+  const composer = document.getElementById('composer') ?? document.querySelector('.composer');
+  if (composer instanceof HTMLElement) {
+    composer.hidden = !visible;
+    composer.style.display = visible ? '' : 'none';
+  }
+  const controls = document.getElementById('controls') ?? document.querySelector('.composer-controls');
+  if (controls instanceof HTMLElement) {
+    controls.hidden = !visible;
+  }
+}
+
 function renderFeedGate(): void {
   const feed = document.getElementById('feed');
   if (!feed) {
@@ -1720,7 +1733,67 @@ function renderFeedGate(): void {
     return;
   }
 
-  if (!state.workspaceRoot && state.surface !== 'cosmos') {
+  if (state.surface === 'cosmos' && state.auth.phase === 'ok') {
+    setComposerEnabled(false);
+    setCosmosComposerVisible(false);
+    feed.innerHTML = '';
+    state.turns.clear();
+    const gate = el('div', 'setup-gate cosmos-access-gate');
+    gate.id = 'setup-gate';
+    const logo = document.createElement('img');
+    logo.className = 'setup-logo';
+    logo.src = app.dataset.logoUri ?? '';
+    logo.alt = 'Augment';
+    gate.append(logo, el('div', 'eyebrow', 'AUGMENT · COSMOS'));
+    gate.appendChild(el('h2', undefined, 'Cosmos web app'));
+    gate.appendChild(
+      el(
+        'p',
+        undefined,
+        'Chat, files, and sessions run in Cosmos itself. This sidebar opens that site and holds push targets (location, environment, expert). Auto stays on Local only.',
+      ),
+    );
+    if (state.cosmos.status) {
+      gate.appendChild(el('div', 'cosmos-hint', state.cosmos.status));
+    }
+    const actions = el('div', 'setup-actions');
+    const open = el('button', 'primary-btn', 'Open Cosmos') as HTMLButtonElement;
+    open.type = 'button';
+    open.addEventListener('click', () => {
+      if (state.cosmos.agentId) {
+        post({ type: 'openCosmosSession', agentId: state.cosmos.agentId });
+      } else {
+        post({ type: 'openCosmos' });
+      }
+    });
+    const refresh = el('button', 'chip-add', 'Refresh sessions') as HTMLButtonElement;
+    refresh.type = 'button';
+    refresh.addEventListener('click', () => post({ type: 'refreshCosmos' }));
+    actions.append(open, refresh);
+    gate.appendChild(actions);
+    const recent = (state.cosmos.agents ?? []).slice(0, 6);
+    if (recent.length) {
+      gate.appendChild(el('div', 'settings-label', 'RECENT SESSIONS'));
+      const list = el('div', 'empty-actions');
+      for (const agent of recent) {
+        const row = el('button', 'suggestion-card') as HTMLButtonElement;
+        row.type = 'button';
+        row.append(
+          el('span', 'suggestion-icon', '↗'),
+          document.createTextNode(agent.name || agent.id.slice(0, 8)),
+        );
+        row.addEventListener('click', () => post({ type: 'openCosmosSession', agentId: agent.id }));
+        list.appendChild(row);
+      }
+      gate.appendChild(list);
+    }
+    feed.appendChild(gate);
+    return;
+  }
+
+  setCosmosComposerVisible(true);
+
+  if (!state.workspaceRoot) {
     setComposerEnabled(false);
     feed.innerHTML = '';
     state.turns.clear();
@@ -1767,25 +1840,17 @@ function renderFeedGate(): void {
   heroLogo.src = app.dataset.logoUri ?? '';
   heroLogo.alt = 'Augment';
   empty.appendChild(heroLogo);
-  const onCosmos = state.surface === 'cosmos';
-  empty.appendChild(el('div', 'eyebrow', onCosmos ? 'AUGMENT · COSMOS' : 'AUGMENT · LOCAL'));
+  empty.appendChild(el('div', 'eyebrow', 'AUGMENT · LOCAL'));
   empty.appendChild(el('h2', undefined, `Ready in ${workspaceLabel()}`));
   empty.appendChild(
     el(
       'p',
       undefined,
-      onCosmos
-        ? 'This chat runs in Cosmos. A local folder is optional. Drag in or pin a file when Cosmos should receive that one file.'
-        : 'Explore, understand, and change your code with an agent that knows your workspace.',
+      'Explore, understand, and change your code with an agent that knows your workspace.',
     ),
   );
   const actions = el('div', 'empty-actions');
-  const suggestions: Array<[string, string]> = onCosmos
-    ? [
-        ['What is selected?', 'Which Cosmos environment and file location are selected, and which files are already there?'],
-        ['Help me build', 'Help me plan the next change in the selected Cosmos file location.'],
-      ]
-    : [
+  const suggestions: Array<[string, string]> = [
         ['Explain this workspace', 'Give me a concise overview of this workspace and its architecture.'],
         ['Find problems', 'Inspect the current workspace for likely bugs or diagnostics and suggest fixes.'],
         ['Help me build', 'Help me plan and implement the next useful improvement in this project.'],
@@ -3844,9 +3909,33 @@ function renderSurfaceChrome(): void {
   const bar = document.getElementById('cosmos-bar');
   if (bar) {
     bar.innerHTML = '';
-    bar.classList.remove('open');
+    const onCosmos = state.surface === 'cosmos';
+    bar.classList.toggle('open', onCosmos);
+    if (onCosmos) {
+      const open = el('button', 'secondary-btn', 'Open Cosmos') as HTMLButtonElement;
+      open.type = 'button';
+      open.addEventListener('click', () => {
+        if (state.cosmos.agentId) {
+          post({ type: 'openCosmosSession', agentId: state.cosmos.agentId });
+        } else {
+          post({ type: 'openCosmos' });
+        }
+      });
+      const pushHint = el(
+        'div',
+        'cosmos-hint',
+        'Push from Local creates one session in the location below. Chat continues in the Cosmos web app.',
+      );
+      bar.append(open, pushHint);
+      appendCosmosOptions(bar);
+    }
   }
   renderCosmosTarget();
+  setCosmosComposerVisible(state.surface === 'local');
+  renderModelMenu();
+  if (state.surface === 'cosmos' || document.getElementById('setup-gate')) {
+    renderFeedGate();
+  }
 }
 
 function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
@@ -3869,10 +3958,12 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
     renderControl();
   }
   post({ type: 'setSurface', surface });
+  renderFeedGate();
   window.setTimeout(() => {
     state.surfaceTransitioning = false;
     app.classList.remove('surface-changing');
     renderSurfaceChrome();
+    renderFeedGate();
   }, 180);
 }
 
@@ -4045,7 +4136,7 @@ function renderControl(): void {
     el(
       'p',
       'control-note',
-      'Efficient prefers lower-cost models, Regular balances cost and capability, and Max prefers the strongest suitable model. Disabled models remain available as fixed picks.',
+      'Local only — Cosmos uses the web app’s own models. Efficient prefers lower-cost models, Regular balances cost and capability, and Max prefers the strongest suitable model. Disabled models remain available as fixed picks on Local.',
     ),
   );
   const eligibility = el('div', 'auto-eligibility');

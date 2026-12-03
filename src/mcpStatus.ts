@@ -283,3 +283,13 @@ export function getCosmosConnectorsUrl(baseUrl: string): string {
 export function getCosmosHomeUrl(baseUrl: string): string {
   return baseUrl.replace(/\/+$/, '');
 }
+
+/** Deep-link into a Cosmos web session (agent id from `auggie cloud session create`). */
+export function getCosmosSessionUrl(baseUrl: string, agentId: string): string {
+  const base = getCosmosHomeUrl(baseUrl);
+  const id = agentId.trim();
+  if (!id) {
+    return base;
+  }
+  return `${base}/session/${encodeURIComponent(id)}`;
+}

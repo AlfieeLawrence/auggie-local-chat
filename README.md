@@ -7,13 +7,13 @@ The chat sits in the secondary sidebar. Settings sit on the activity bar. Local 
 ## Install on this machine or another
 
 1. Build the install file: `npm install`, then `npm run package`.
-2. Download `auggie-local-chat-0.5.5.vsix` from the GitHub release, or build it with `npm run package`.
+2. Download `auggie-local-chat-0.6.0.vsix` from the GitHub release, or build it with `npm run package`.
 3. In VS Code or VS Code Insiders, open the Extensions view, choose **Install from VSIX...**, and pick that file.
 
 From a terminal:
 
 ```bash
-code --install-extension auggie-local-chat-0.5.5.vsix --force
+code --install-extension auggie-local-chat-0.6.0.vsix --force
 ```
 
 On Insiders, use `code-insiders` instead of `code`. Reload the window after it installs. The other machine needs Node.js and a signed-in `auggie` CLI. The extension prompts for both on first launch. The shared browser tab needs Google Chrome or Microsoft Edge.
@@ -35,7 +35,8 @@ On Insiders, use `code-insiders` instead of `code`. Reload the window after it i
 - Tracked background tasks that can run in their own session while the main chat continues
 - Local and Cosmos session history grouped by file location; Cosmos loads up to the CLI's 500-session limit, including archived chats
 - Local MCP servers plus Cosmos connectors
-- Local and Cosmos surfaces, with push and bring on the Auggie status item
+- Local ACP chat (with Auto) and a Cosmos surface that opens the real Cosmos web app
+- Push from Local creates **one** Cosmos session in the selected location, then opens it in Simple Browser
 - Credit totals from Auggie sessions saved on this computer
 - Status bar usage opens a quick dialog instead of focusing the bottom panel
 

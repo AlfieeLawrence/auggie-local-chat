@@ -633,6 +633,8 @@ export async function createCosmosSession(options: {
   message: string;
   environmentKind?: string;
   environmentId?: string;
+  /** Cosmos Space / file-location id (`--space-id`). */
+  spaceId?: string;
 }): Promise<{ agentId: string; detail: string }> {
   const args = [
     'cloud',
@@ -645,6 +647,9 @@ export async function createCosmosSession(options: {
     '--message',
     options.message,
   ];
+  if (options.spaceId?.trim()) {
+    args.push('--space-id', options.spaceId.trim());
+  }
   const kind = options.environmentKind ?? '';
   const environmentType = kind === 'daemon' ? 'daemon' : kind === 'daemon_pool' ? 'pool' : '';
   if (environmentType && options.environmentId) {
@@ -656,14 +661,18 @@ export async function createCosmosSession(options: {
     timeoutMs: 60000,
   });
   const blob = `${result.stdout}\n${result.stderr}`;
-  const agentId = (blob.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i) ?? [])[0] ?? '';
+  const parsed = asRecord(parseJson(result.stdout));
+  const agentId =
+    String(parsed?.agentId ?? parsed?.id ?? parsed?.sessionId ?? '').trim() ||
+    (blob.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i) ?? [])[0] ||
+    '';
   if (result.code === 0 && agentId) {
-    return { agentId, detail: `Pushed to Cosmos agent ${agentId}.` };
+    return { agentId, detail: `Created Cosmos session ${agentId}.` };
   }
   const detail = blob.replace(/\s+/g, ' ').trim().slice(0, 500);
   return {
     agentId: '',
-    detail: detail || 'Cosmos did not return a new agent id. The local chat is still streaming with --cloud.',
+    detail: detail || 'Cosmos did not return a new session id.',
   };
 }
 

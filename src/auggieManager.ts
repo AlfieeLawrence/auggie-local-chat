@@ -193,12 +193,7 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   get workspaceRoot(): string | null {
-    const opened = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
-    const picked = this.settings.cloudMode ? this.settings.cosmosFolder?.trim() : '';
-    if (picked && fs.existsSync(picked)) {
-      return picked;
-    }
-    return opened;
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
   }
 
   get extraWorkspaces(): string[] {
@@ -366,12 +361,8 @@ export class AuggieManager implements vscode.Disposable {
     });
   }
 
-  /**
-   * Close the ACP client without starting a new one.
-   * Used when switching to Cosmos with no open agent — bare `--cloud` would
-   * create empty "starting" cloud sessions on every surface flip.
-   */
-  async disconnect(message = 'Open a Cosmos chat from History or start a new one.'): Promise<void> {
+  /** Close the ACP client without starting a new one. */
+  async disconnect(message = 'Auggie disconnected.'): Promise<void> {
     await this.enqueueLifecycle(async () => {
       await this.closeClient();
       if (this.disposed) {
@@ -539,16 +530,6 @@ export class AuggieManager implements vscode.Disposable {
       this.emit({ type: 'sessionUpdated', session: this.journal.info() });
       this.emit({ type: 'contextUsage', usage: this.journal.contextUsage() });
       if (this.disposed) {
-        return;
-      }
-      // Defer bare `--cloud` until the first prompt so New Chat does not spawn
-      // empty Cosmos "starting" sessions on the website.
-      if (this.settings.cloudMode && !this.settings.cosmosAgentId?.trim()) {
-        this.emit({
-          type: 'clientStatus',
-          ready: true,
-          message: 'Ready — send a message to start a Cosmos chat.',
-        });
         return;
       }
       if (!this.initPromise) {
@@ -736,13 +717,8 @@ export class AuggieManager implements vscode.Disposable {
       askPermission('bash');
     }
 
-    if (this.settings.cloudMode && this.settings.cosmosAgentId?.trim()) {
-      args.push('--cloud-agent', this.settings.cosmosAgentId.trim());
-    } else if (this.settings.cloudMode) {
-      args.push('--cloud');
-    } else {
-      args.push('--no-cloud');
-    }
+    // Local ACP only. Cosmos chat runs in the website / Simple Browser panel.
+    args.push('--no-cloud');
 
     if (
       this.settings.enableToolSearch ||
@@ -787,7 +763,7 @@ export class AuggieManager implements vscode.Disposable {
     }
 
     const root = this.workspaceRoot;
-    if (!root && !this.settings.cloudMode) {
+    if (!root) {
       this.emit({
         type: 'clientStatus',
         ready: false,
@@ -1012,15 +988,6 @@ export class AuggieManager implements vscode.Disposable {
       case 'agent_message': {
         let text = extractTextContent(update.content ?? update);
         if (text) {
-          if (!this.workspaceRoot && this.settings.cloudMode) {
-            const notice = this.settings.cosmosProjectName?.trim()
-              ? 'Local indexing is disabled because no local folder is attached; this chat is associated with the selected Cosmos location.'
-              : 'Local indexing is disabled because no local folder is attached. Select a Cosmos location or add a file for code context.';
-            text = text.replace(
-              /Indexing disabled for current workspace "[^"]*"\.?/gi,
-              notice,
-            );
-          }
           this.currentAssistantText += text;
           this.emit({ type: 'textChunk', turnId, text });
         }
@@ -1133,31 +1100,6 @@ export class AuggieManager implements vscode.Disposable {
     if (this.settings.sandboxTerminal && this.workspaceRoot) {
       sections.push(
         `[Terminal Workspace Guard]\nKeep terminal work inside: ${this.workspaceRoot}. Avoid absolute external paths and request approval before commands.`,
-      );
-    }
-    if (this.settings.cloudMode) {
-      const folder = this.workspaceRoot;
-      const environment = this.settings.cosmosEnvironmentLabel || this.settings.cosmosEnvironmentId;
-      sections.push(
-        [
-          '[Cosmos]',
-          'This chat is running on the Cosmos surface and should stay available in Cosmos.',
-          'A local folder is optional. Do not ask the user to open one before you can work.',
-          folder
-            ? `A local folder is also open and can be read when the user is working locally: ${folder}.`
-            : 'No local folder is open. Do not require one.',
-          'Files on this computer are not in the Cosmos file workspace unless a path below says they were uploaded.',
-          'If the user asks to open, pin, drag in, or share one specific local file, call vscode_pin_file so that file is uploaded. Do not read other local paths as if Cosmos already has them.',
-          this.settings.cosmosProjectName
-            ? `Cosmos file location: ${this.settings.cosmosProjectName}.`
-            : 'No Cosmos file location is selected.',
-          environment
-            ? `Preferred cloud environment: ${environment}.`
-            : 'No cloud environment is selected, so use the account default.',
-          this.settings.cosmosPrivate
-            ? 'Privacy: private. Prefer the user\'s personal environment and do not treat this chat as team-shared.'
-            : 'Privacy: shared. Shared team environments and context are allowed.',
-        ].join('\n'),
       );
     }
     if (this.settings.sharedBrowser) {
