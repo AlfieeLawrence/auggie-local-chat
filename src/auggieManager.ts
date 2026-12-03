@@ -1069,6 +1069,20 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   private assemblePrompt(prompt: string, attachments: ContextAttachment[]): string {
+    // Cosmos should match the website: send the user's message as-is (no Local
+    // system preamble, GitLab/browser blocks, mode instructions, etc.).
+    if (this.settings.cloudMode) {
+      this.importedNote = '';
+      const uploaded = attachments
+        .filter((a) => a.remotePath)
+        .map((a) => a.remotePath!.trim())
+        .filter(Boolean);
+      if (!uploaded.length) {
+        return prompt;
+      }
+      return `${prompt}\n\nAttached files:\n${uploaded.map((path) => `- ${path}`).join('\n')}`;
+    }
+
     const sections: string[] = [];
     const modeInstruction: Record<AppMode, string> = {
       interactive:
@@ -1080,7 +1094,6 @@ export class AuggieManager implements vscode.Disposable {
       autopilot:
         'Work autonomously toward the requested outcome. Verify changes and respect all permission prompts.',
     };
-    // Lead with the real user text so Cosmos titles/history match the website.
     // Git identity stays on `--rule` only — never in the prompt body.
     sections.push(`[User request]\n${prompt}`);
     sections.push(
@@ -1121,25 +1134,6 @@ export class AuggieManager implements vscode.Disposable {
     if (this.settings.sandboxTerminal && this.workspaceRoot) {
       sections.push(
         `[Terminal Workspace Guard]\nKeep terminal work inside: ${this.workspaceRoot}. Avoid absolute external paths and request approval before commands.`,
-      );
-    }
-    if (this.settings.cloudMode) {
-      const environment = this.settings.cosmosEnvironmentLabel || this.settings.cosmosEnvironmentId;
-      sections.push(
-        [
-          '[Cosmos]',
-          'This chat is bound to one Cosmos cloud session (same conversation as the website).',
-          'Files on this computer are not in the Cosmos workspace unless a path below says they were uploaded.',
-          this.settings.cosmosProjectName
-            ? `Cosmos file location: ${this.settings.cosmosProjectName}.`
-            : 'No Cosmos file location is selected.',
-          environment
-            ? `Preferred cloud environment: ${environment}.`
-            : 'No cloud environment is selected, so use the account default.',
-          this.settings.cosmosPrivate
-            ? 'Privacy: private.'
-            : 'Privacy: shared.',
-        ].join('\n'),
       );
     }
     if (this.settings.sharedBrowser) {
