@@ -1733,67 +1733,9 @@ function renderFeedGate(): void {
     return;
   }
 
-  if (state.surface === 'cosmos' && state.auth.phase === 'ok') {
-    setComposerEnabled(false);
-    setCosmosComposerVisible(false);
-    feed.innerHTML = '';
-    state.turns.clear();
-    const gate = el('div', 'setup-gate cosmos-access-gate');
-    gate.id = 'setup-gate';
-    const logo = document.createElement('img');
-    logo.className = 'setup-logo';
-    logo.src = app.dataset.logoUri ?? '';
-    logo.alt = 'Augment';
-    gate.append(logo, el('div', 'eyebrow', 'AUGMENT · COSMOS'));
-    gate.appendChild(el('h2', undefined, 'Cosmos web app'));
-    gate.appendChild(
-      el(
-        'p',
-        undefined,
-        'Chat, files, and sessions run in Cosmos itself. This sidebar opens that site and holds push targets (location, environment, expert). Auto stays on Local only.',
-      ),
-    );
-    if (state.cosmos.status) {
-      gate.appendChild(el('div', 'cosmos-hint', state.cosmos.status));
-    }
-    const actions = el('div', 'setup-actions');
-    const open = el('button', 'primary-btn', 'Open Cosmos') as HTMLButtonElement;
-    open.type = 'button';
-    open.addEventListener('click', () => {
-      if (state.cosmos.agentId) {
-        post({ type: 'openCosmosSession', agentId: state.cosmos.agentId });
-      } else {
-        post({ type: 'openCosmos' });
-      }
-    });
-    const refresh = el('button', 'chip-add', 'Refresh sessions') as HTMLButtonElement;
-    refresh.type = 'button';
-    refresh.addEventListener('click', () => post({ type: 'refreshCosmos' }));
-    actions.append(open, refresh);
-    gate.appendChild(actions);
-    const recent = (state.cosmos.agents ?? []).slice(0, 6);
-    if (recent.length) {
-      gate.appendChild(el('div', 'settings-label', 'RECENT SESSIONS'));
-      const list = el('div', 'empty-actions');
-      for (const agent of recent) {
-        const row = el('button', 'suggestion-card') as HTMLButtonElement;
-        row.type = 'button';
-        row.append(
-          el('span', 'suggestion-icon', '↗'),
-          document.createTextNode(agent.name || agent.id.slice(0, 8)),
-        );
-        row.addEventListener('click', () => post({ type: 'openCosmosSession', agentId: agent.id }));
-        list.appendChild(row);
-      }
-      gate.appendChild(list);
-    }
-    feed.appendChild(gate);
-    return;
-  }
-
   setCosmosComposerVisible(true);
 
-  if (!state.workspaceRoot) {
+  if (!state.workspaceRoot && state.surface !== 'cosmos') {
     setComposerEnabled(false);
     feed.innerHTML = '';
     state.turns.clear();
@@ -1840,17 +1782,25 @@ function renderFeedGate(): void {
   heroLogo.src = app.dataset.logoUri ?? '';
   heroLogo.alt = 'Augment';
   empty.appendChild(heroLogo);
-  empty.appendChild(el('div', 'eyebrow', 'AUGMENT · LOCAL'));
-  empty.appendChild(el('h2', undefined, `Ready in ${workspaceLabel()}`));
+  const onCosmos = state.surface === 'cosmos';
+  empty.appendChild(el('div', 'eyebrow', onCosmos ? 'AUGMENT · COSMOS' : 'AUGMENT · LOCAL'));
+  empty.appendChild(el('h2', undefined, onCosmos ? 'Cosmos chat' : `Ready in ${workspaceLabel()}`));
   empty.appendChild(
     el(
       'p',
       undefined,
-      'Explore, understand, and change your code with an agent that knows your workspace.',
+      onCosmos
+        ? 'One cloud session per chat, filed in the location you select. Uses your `auggie login` — Auto stays on Local. Attachments upload into the Cosmos workspace like the website.'
+        : 'Explore, understand, and change your code with an agent that knows your workspace.',
     ),
   );
   const actions = el('div', 'empty-actions');
-  const suggestions: Array<[string, string]> = [
+  const suggestions: Array<[string, string]> = onCosmos
+    ? [
+        ['What’s selected?', 'Which Cosmos environment and file location are selected for this session?'],
+        ['Help me build', 'Help me plan the next change in the selected Cosmos file location.'],
+      ]
+    : [
         ['Explain this workspace', 'Give me a concise overview of this workspace and its architecture.'],
         ['Find problems', 'Inspect the current workspace for likely bugs or diagnostics and suggest fixes.'],
         ['Help me build', 'Help me plan and implement the next useful improvement in this project.'],
@@ -3912,30 +3862,15 @@ function renderSurfaceChrome(): void {
     const onCosmos = state.surface === 'cosmos';
     bar.classList.toggle('open', onCosmos);
     if (onCosmos) {
-      const open = el('button', 'secondary-btn', 'Open Cosmos') as HTMLButtonElement;
-      open.type = 'button';
-      open.addEventListener('click', () => {
-        if (state.cosmos.agentId) {
-          post({ type: 'openCosmosSession', agentId: state.cosmos.agentId });
-        } else {
-          post({ type: 'openCosmos' });
-        }
-      });
-      const pushHint = el(
-        'div',
-        'cosmos-hint',
-        'Push from Local creates one session in the location below. Chat continues in the Cosmos web app.',
-      );
-      bar.append(open, pushHint);
       appendCosmosOptions(bar);
+      if (state.cosmos.status) {
+        bar.appendChild(el('div', 'cosmos-hint', state.cosmos.status));
+      }
     }
   }
   renderCosmosTarget();
-  setCosmosComposerVisible(state.surface === 'local');
+  setCosmosComposerVisible(true);
   renderModelMenu();
-  if (state.surface === 'cosmos' || document.getElementById('setup-gate')) {
-    renderFeedGate();
-  }
 }
 
 function requestSurfaceChange(surface: 'local' | 'cosmos'): void {

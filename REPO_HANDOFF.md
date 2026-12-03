@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-03  
 **Product:** VS Code extension `auggie-local-chat` (publisher `augment-local`)  
-**Version on disk:** `0.6.0`  
-**Git:** tag/release target `0.6.0` (Cosmos = web access point; Local ACP + Auto unchanged)  
+**Version on disk:** `0.6.1`  
+**Git:** tag/release target `0.6.1` (in-extension Cosmos: one `--cloud-agent` session + location; Auto Local-only)  
 **Remote:** https://github.com/AlfieeLawrence/auggie-local-chat (private)  
 **Local path:** `c:\Users\alfie\Local Documents\augment-codevscode extension`  
-**VSIX:** `auggie-local-chat-0.6.0.vsix`
+**VSIX:** `auggie-local-chat-0.6.1.vsix`
 
 Use this file to bring another human/agent up to speed. Prefer this over chat history.
 
@@ -22,7 +22,7 @@ Standalone **agentic chat** for VS Code / Insiders / Cursor, powered by the loca
 | Settings | Activity bar | Modes, permissions, Cosmos, Auto Routing |
 | Usage | Bottom panel + status-bar sparkle | Credits / context / quick actions |
 
-Surfaces: **Local** (ACP + Auto; open folder) and **Cosmos** (opens the real Cosmos website via Simple Browser — no `--cloud` ACP chat). **Push to Cosmos** creates one `auggie cloud session create` (with `--space-id` / project attach) then opens that session URL.
+Surfaces: **Local** (ACP + Auto) and **Cosmos** (in-extension chat via CLI auth). Cosmos never uses bare `--cloud`; first send creates one session with `--space-id` + project attach, then all turns use `--cloud-agent <id>`. Auto is Local-only.
 
 ---
 
@@ -35,7 +35,8 @@ Surfaces: **Local** (ACP + Auto; open folder) and **Cosmos** (opens the real Cos
 | `7cec126` | 0.3.0 pre-Auto UI + review + background tasks |
 | `d15f93b` | Audit patches (ACP text arrays, MCP gate, review capture) |
 | **0.5.0** | Auto Router (Efficient / Regular / Max) + history/Cosmos polish + Node 22 / audit-clean deps |
-| **0.6.0** | Cosmos stripped of ACP `--cloud`; web access point + one-session Local push |
+| **0.6.0** | Brief web-access experiment |
+| **0.6.1** | In-extension Cosmos again: one bound `--cloud-agent` session + location; Auto Local-only |
 
 **Authoring rule:** Never add `Co-authored-by`, never change git config, never rewrite authorship. Commits as Alfie alone.
 

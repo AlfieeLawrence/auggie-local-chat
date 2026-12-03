@@ -644,9 +644,10 @@ export async function createCosmosSession(options: {
     options.expertId,
     '--name',
     options.name,
-    '--message',
-    options.message,
   ];
+  if (options.message?.trim()) {
+    args.push('--message', options.message.trim());
+  }
   if (options.spaceId?.trim()) {
     args.push('--space-id', options.spaceId.trim());
   }

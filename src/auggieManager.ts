@@ -193,7 +193,12 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   get workspaceRoot(): string | null {
-    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
+    const opened = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath ?? null;
+    const picked = this.settings.cloudMode ? this.settings.cosmosFolder?.trim() : '';
+    if (picked && fs.existsSync(picked)) {
+      return picked;
+    }
+    return opened;
   }
 
   get extraWorkspaces(): string[] {
@@ -532,6 +537,15 @@ export class AuggieManager implements vscode.Disposable {
       if (this.disposed) {
         return;
       }
+      // Wait for a bound cosmosAgentId before connecting — bare --cloud is forbidden.
+      if (this.settings.cloudMode && !this.settings.cosmosAgentId?.trim()) {
+        this.emit({
+          type: 'clientStatus',
+          ready: true,
+          message: 'Ready — send a message to start one Cosmos session.',
+        });
+        return;
+      }
       if (!this.initPromise) {
         this.initPromise = this.createClient().finally(() => {
           this.initPromise = null;
@@ -717,8 +731,13 @@ export class AuggieManager implements vscode.Disposable {
       askPermission('bash');
     }
 
-    // Local ACP only. Cosmos chat runs in the website / Simple Browser panel.
-    args.push('--no-cloud');
+    // Never bare `--cloud` — that creates a new website session on every reconnect.
+    // Cosmos must bind an existing agent id; Local stays --no-cloud.
+    if (this.settings.cloudMode && this.settings.cosmosAgentId?.trim()) {
+      args.push('--cloud-agent', this.settings.cosmosAgentId.trim());
+    } else {
+      args.push('--no-cloud');
+    }
 
     if (
       this.settings.enableToolSearch ||
@@ -763,11 +782,13 @@ export class AuggieManager implements vscode.Disposable {
     }
 
     const root = this.workspaceRoot;
-    if (!root) {
+    if (!root && !(this.settings.cloudMode && this.settings.cosmosAgentId?.trim())) {
       this.emit({
         type: 'clientStatus',
         ready: false,
-        message: 'Open a folder or workspace so Auggie can bind to your code.',
+        message: this.settings.cloudMode
+          ? 'Start a Cosmos chat (or open a History session) so Auggie can bind to a cloud agent.'
+          : 'Open a folder or workspace so Auggie can bind to your code.',
       });
       return;
     }
@@ -1100,6 +1121,25 @@ export class AuggieManager implements vscode.Disposable {
     if (this.settings.sandboxTerminal && this.workspaceRoot) {
       sections.push(
         `[Terminal Workspace Guard]\nKeep terminal work inside: ${this.workspaceRoot}. Avoid absolute external paths and request approval before commands.`,
+      );
+    }
+    if (this.settings.cloudMode) {
+      const environment = this.settings.cosmosEnvironmentLabel || this.settings.cosmosEnvironmentId;
+      sections.push(
+        [
+          '[Cosmos]',
+          'This chat is bound to one Cosmos cloud session (same conversation as the website).',
+          'Files on this computer are not in the Cosmos workspace unless a path below says they were uploaded.',
+          this.settings.cosmosProjectName
+            ? `Cosmos file location: ${this.settings.cosmosProjectName}.`
+            : 'No Cosmos file location is selected.',
+          environment
+            ? `Preferred cloud environment: ${environment}.`
+            : 'No cloud environment is selected, so use the account default.',
+          this.settings.cosmosPrivate
+            ? 'Privacy: private.'
+            : 'Privacy: shared.',
+        ].join('\n'),
       );
     }
     if (this.settings.sharedBrowser) {
