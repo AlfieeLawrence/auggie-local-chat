@@ -497,6 +497,14 @@ export class AuggieManager implements vscode.Disposable {
     this.settings = next;
   }
 
+  /** Invalidate in-flight createClient work after a timeout/restart. */
+  private clientGeneration = 0;
+
+  private clientStartTimeoutMs(): number {
+    // Cloud --cloud-agent binds are much slower than local ACP.
+    return this.settings.cloudMode ? 90_000 : 25_000;
+  }
+
   async ensureClient(): Promise<void> {
     if (this.disposed) {
       return;
@@ -511,9 +519,17 @@ export class AuggieManager implements vscode.Disposable {
       // A prior Stop/surface switch may have left cancelRequested set — allow rebind.
       this.cancelRequested = false;
       if (!this.initPromise) {
-        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Starting Auggie').finally(() => {
-          this.initPromise = null;
-        });
+        const generation = this.clientGeneration;
+        const label = this.settings.cloudMode ? 'Starting Cosmos Auggie' : 'Starting Auggie';
+        this.initPromise = this.withTimeout(this.createClient(generation), this.clientStartTimeoutMs(), label)
+          .catch(async (error) => {
+            this.clientGeneration += 1;
+            await this.closeClient();
+            throw error;
+          })
+          .finally(() => {
+            this.initPromise = null;
+          });
       }
       await this.initPromise;
     });
@@ -521,6 +537,7 @@ export class AuggieManager implements vscode.Disposable {
 
   async restart(): Promise<void> {
     await this.enqueueLifecycle(async () => {
+      this.clientGeneration += 1;
       await this.closeClient();
       if (this.disposed) {
         return;
@@ -528,9 +545,17 @@ export class AuggieManager implements vscode.Disposable {
       // Stop/surface switch sets cancelRequested; clear so ACP can come back.
       this.cancelRequested = false;
       if (!this.initPromise) {
-        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Restarting Auggie').finally(() => {
-          this.initPromise = null;
-        });
+        const generation = this.clientGeneration;
+        const label = this.settings.cloudMode ? 'Connecting Cosmos' : 'Restarting Auggie';
+        this.initPromise = this.withTimeout(this.createClient(generation), this.clientStartTimeoutMs(), label)
+          .catch(async (error) => {
+            this.clientGeneration += 1;
+            await this.closeClient();
+            throw error;
+          })
+          .finally(() => {
+            this.initPromise = null;
+          });
       }
       await this.initPromise;
     });
@@ -699,6 +724,7 @@ export class AuggieManager implements vscode.Disposable {
 
   async newSession(): Promise<void> {
     await this.enqueueLifecycle(async () => {
+      this.clientGeneration += 1;
       await this.journal.discardIfEmpty();
       await this.closeClient();
       this.importedNote = '';
@@ -719,9 +745,20 @@ export class AuggieManager implements vscode.Disposable {
         return;
       }
       if (!this.initPromise) {
-        this.initPromise = this.createClient().finally(() => {
-          this.initPromise = null;
-        });
+        const generation = this.clientGeneration;
+        this.initPromise = this.withTimeout(
+          this.createClient(generation),
+          this.clientStartTimeoutMs(),
+          this.settings.cloudMode ? 'Starting Cosmos' : 'Starting Auggie',
+        )
+          .catch(async (error) => {
+            this.clientGeneration += 1;
+            await this.closeClient();
+            throw error;
+          })
+          .finally(() => {
+            this.initPromise = null;
+          });
       }
       await this.initPromise;
     });
@@ -876,9 +913,20 @@ export class AuggieManager implements vscode.Disposable {
         }
         this.cancelRequested = false;
         // Transcript already painted; restart ACP for follow-up turns without blocking first paint.
-        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Opening session').finally(() => {
-          this.initPromise = null;
-        });
+        const generation = ++this.clientGeneration;
+        this.initPromise = this.withTimeout(
+          this.createClient(generation),
+          this.clientStartTimeoutMs(),
+          'Opening session',
+        )
+          .catch(async (error) => {
+            this.clientGeneration += 1;
+            await this.closeClient();
+            throw error;
+          })
+          .finally(() => {
+            this.initPromise = null;
+          });
         await this.initPromise;
       });
     } catch {
@@ -1001,8 +1049,8 @@ export class AuggieManager implements vscode.Disposable {
     return args;
   }
 
-  private async createClient(): Promise<void> {
-    if (this.disposed) {
+  private async createClient(generation = this.clientGeneration): Promise<void> {
+    if (this.disposed || generation !== this.clientGeneration) {
       return;
     }
 
@@ -1021,7 +1069,7 @@ export class AuggieManager implements vscode.Disposable {
     this.emit({
       type: 'clientStatus',
       ready: false,
-      message: 'Starting Auggie…',
+      message: this.settings.cloudMode ? 'Connecting Cosmos…' : 'Starting Auggie…',
     });
 
     try {
@@ -1075,7 +1123,7 @@ export class AuggieManager implements vscode.Disposable {
         >[0],
         (request) => this.handlePermissionRequest(request),
       );
-      if (this.disposed) {
+      if (this.disposed || generation !== this.clientGeneration) {
         await client.close();
         return;
       }
@@ -1096,6 +1144,9 @@ export class AuggieManager implements vscode.Disposable {
           : 'Auggie ready — chat to explore and edit your workspace.',
       });
     } catch (err) {
+      if (generation !== this.clientGeneration) {
+        return;
+      }
       const message = this.formatInitError(err);
       this.client = null;
       this.clientCloudAgentId = null;
@@ -1130,6 +1181,14 @@ export class AuggieManager implements vscode.Disposable {
         'Usually caused by restarting while Auto is selected, or overlapping client restarts.',
         'Use Restart Client once, or pick a concrete model and try again.',
       ].join('\n');
+    }
+    if (/timed out/i.test(text)) {
+      return this.settings.cloudMode
+        ? [
+            text,
+            'Cosmos binds are slower than Local. Check your network, pick a fixed model (not Auto), then try again.',
+          ].join('\n')
+        : text;
     }
     return `Failed to start Auggie:\n${text}`;
   }
@@ -1609,6 +1668,8 @@ export class AuggieManager implements vscode.Disposable {
     this.currentAssistantText = '';
     this.seenToolCalls.clear();
     this.journal.logUser(prompt, attachments, this.settings.appMode);
+    // First user message materializes the session with a derived title — refresh tab/history lists.
+    this.emit({ type: 'sessionsUpdated', sessions: this.listSessions() });
     this.emit({ type: 'turnStart', turnId, ...turnRoute });
 
     try {

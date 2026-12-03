@@ -438,7 +438,7 @@ function mountChat(): void {
   const newBtn = iconButton('＋', 'New chat', () => {
     state.historyOpen = false;
     renderHistoryMenu();
-    startNewLocalTab();
+    startNewChat();
   });
   const historyBtn = iconButton('', 'Chat history', () => {
     state.historyOpen = !state.historyOpen;
@@ -924,6 +924,10 @@ function syncOpenTabTitles(): void {
   }
 }
 
+function titleFromPrompt(prompt: string, fallback = 'New chat'): string {
+  return prompt.replace(/\s+/g, ' ').trim().slice(0, 80) || fallback;
+}
+
 function ensureLocalTab(sessionId: string, title?: string): void {
   const id = sessionId.trim();
   if (!id || id === 'starting') {
@@ -951,6 +955,19 @@ function isUnsavedBlankSession(sessionId: string): boolean {
   return !state.sessions.some((session) => session.id === id);
 }
 
+/** Blank chats stay off the tab bar until the user actually sends a message. */
+function shouldShowLocalTab(sessionId: string, title?: string): boolean {
+  const id = sessionId.trim();
+  if (!id || id === 'starting') {
+    return false;
+  }
+  if (!isUnsavedBlankSession(id)) {
+    return true;
+  }
+  const label = (title || tabTitleFor(id)).trim();
+  return Boolean(label) && label !== 'New chat';
+}
+
 function removeLocalTab(sessionId: string): void {
   const id = sessionId.trim();
   if (!id) {
@@ -974,16 +991,22 @@ function dropBlankTabIfUnused(sessionId: string, keepId?: string): void {
   post({ type: 'discardEmptySession', sessionId: id });
 }
 
-function startNewLocalTab(): void {
+/** Start a blank chat on the current surface (Local or Cosmos). */
+function startNewChat(): void {
   resetComposerBusyState();
   state.needsSessionResync = false;
-  if (state.surface !== 'local') {
-    requestSurfaceChange('local');
-  }
   clearFeed(true);
   state.agentChanges = [];
   renderSessionChangeBar();
   post({ type: 'newChat' });
+}
+
+/** Used when the last Local tab is closed — always stays on Local. */
+function startNewLocalTab(): void {
+  if (state.surface !== 'local') {
+    requestSurfaceChange('local');
+  }
+  startNewChat();
 }
 
 function isSessionSwitchingUi(): boolean {
@@ -1086,13 +1109,16 @@ function renderSessionTabs(): void {
   if (!show) {
     return;
   }
-  if (state.session.id && state.session.id !== 'starting') {
+  // Only auto-add sessions that already have a real message / saved title.
+  if (state.session.id && shouldShowLocalTab(state.session.id)) {
     ensureLocalTab(state.session.id);
   }
-  // Never keep leftover blank New chat tabs once we've moved on.
-  state.openLocalTabs = state.openLocalTabs.filter(
-    (tab) => tab.id === state.session.id || !isUnsavedBlankSession(tab.id),
-  );
+  // Drop blank "New chat" placeholders — they appear after the first typed send.
+  const pruned = state.openLocalTabs.filter((tab) => shouldShowLocalTab(tab.id, tab.title));
+  if (pruned.length !== state.openLocalTabs.length) {
+    state.openLocalTabs = pruned;
+    persistOpenTabs();
+  }
   syncOpenTabTitles();
   for (const tab of state.openLocalTabs) {
     const button = el(
@@ -2185,6 +2211,11 @@ function deliverPrompt(prompt: string): void {
   const attachments = [...state.attachments];
   const includeActiveFile = state.includeActiveFile;
   renderChips();
+  // First typed message creates/names the Local tab from the prompt.
+  if (state.surface === 'local' && state.session.id && state.session.id !== 'starting') {
+    ensureLocalTab(state.session.id, titleFromPrompt(prompt));
+    renderSessionTabs();
+  }
   setStreaming(true);
   post({ type: 'sendPrompt', prompt, attachments, includeActiveFile });
 }
@@ -2998,7 +3029,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       state.autoSettings = msg.autoSettings ?? { ...DEFAULT_AUTO_SETTINGS };
       state.secrets = msg.secrets ?? [];
       state.ideConnections = msg.ideConnections ?? [];
-      if (state.surface === 'local' && msg.session?.id) {
+      if (state.surface === 'local' && msg.session?.id && shouldShowLocalTab(msg.session.id)) {
         ensureLocalTab(msg.session.id);
       }
       syncControlsFromState();
@@ -3062,12 +3093,21 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
 
     case 'sessionsUpdated':
       state.sessions = msg.sessions;
-      // Drop tabs whose sessions were deleted (keep the live session even if list lags).
+      // Drop tabs for deleted sessions; keep ones that earned a real title from a typed prompt.
       state.openLocalTabs = state.openLocalTabs.filter(
         (tab) =>
-          tab.id === state.session.id ||
-          msg.sessions.some((session) => session.id === tab.id),
+          msg.sessions.some((session) => session.id === tab.id) ||
+          shouldShowLocalTab(tab.id, tab.title),
       );
+      // Promote the live chat into the tab bar once it has a saved/derived title.
+      if (
+        state.surface === 'local' &&
+        state.session.id &&
+        shouldShowLocalTab(state.session.id)
+      ) {
+        const saved = msg.sessions.find((session) => session.id === state.session.id);
+        ensureLocalTab(state.session.id, saved?.title);
+      }
       syncOpenTabTitles();
       persistOpenTabs();
       renderSessionTabs();
@@ -3164,7 +3204,9 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
     case 'sessionUpdated':
       state.session = msg.session;
       if (state.surface === 'local') {
-        ensureLocalTab(msg.session.id);
+        if (shouldShowLocalTab(msg.session.id)) {
+          ensureLocalTab(msg.session.id);
+        }
         renderSessionTabs();
       }
       // Keep last known context meter; host will push contextUsage when available.

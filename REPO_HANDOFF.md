@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-03  
 **Product:** VS Code extension `auggie-local-chat` (publisher `augment-local`)  
-**Version on disk:** `0.7.11`  
-**Git:** tag/release target `0.7.11` (session switch + Cosmos send fixes)  
+**Version on disk:** `0.7.13`  
+**Git:** tag/release target `0.7.13` (Cosmos timeouts, New chat surface, lazy tabs)  
 **Remote:** https://github.com/AlfieeLawrence/auggie-local-chat (private)  
 **Local path:** `c:\Users\alfie\Local Documents\augment-codevscode extension`  
-**VSIX:** `auggie-local-chat-0.7.11.vsix`
+**VSIX:** `auggie-local-chat-0.7.13.vsix`
 
 Use this file to bring another human/agent up to speed. Prefer this over chat history.
 

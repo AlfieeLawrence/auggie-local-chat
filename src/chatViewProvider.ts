@@ -3956,7 +3956,16 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       ? `${created.detail} Filed under ${project.name}.`
       : created.detail;
     this.syncRuntime();
-    await this.manager.restart();
+    try {
+      await this.manager.restart();
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.post({
+        type: 'error',
+        message: `Cosmos session was created but binding timed out: ${message}`,
+      });
+      return false;
+    }
     void this.refreshCosmos();
     if (!this.manager.isReady) {
       this.post({

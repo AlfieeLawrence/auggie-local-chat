@@ -659,9 +659,15 @@ export async function createCosmosSession(options: {
   const result = await runAuggie(args, {
     auggiePath: options.auggiePath,
     cwd: options.cwd,
-    timeoutMs: 60000,
+    timeoutMs: 120000,
   });
   const blob = `${result.stdout}\n${result.stderr}`;
+  if (/\[timeout\]/i.test(blob)) {
+    return {
+      agentId: '',
+      detail: 'Creating a Cosmos session timed out. Check your network and try again.',
+    };
+  }
   const parsed = asRecord(parseJson(result.stdout));
   const agentId =
     String(parsed?.agentId ?? parsed?.id ?? parsed?.sessionId ?? '').trim() ||
