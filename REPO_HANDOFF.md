@@ -2,11 +2,11 @@
 
 **Date:** 2026-12-03  
 **Product:** VS Code extension `auggie-local-chat` (publisher `augment-local`)  
-**Version on disk:** `0.7.2`  
-**Git:** tag/release target `0.7.2` (streaming change-preview cards from local tracker)  
+**Version on disk:** `0.7.8`  
+**Git:** tag/release target `0.7.8` (Cursor-style review dock; Keep clears bar)  
 **Remote:** https://github.com/AlfieeLawrence/auggie-local-chat (private)  
 **Local path:** `c:\Users\alfie\Local Documents\augment-codevscode extension`  
-**VSIX:** `auggie-local-chat-0.7.2.vsix`
+**VSIX:** `auggie-local-chat-0.7.8.vsix`
 
 Use this file to bring another human/agent up to speed. Prefer this over chat history.
 
@@ -245,6 +245,16 @@ Run after Reload with signed-in `auggie` (F5 or installed VSIX).
 - Password-change / MCP auth failure → `vscode_update_secret` pops the same secure form
 
 Smoke: ask “connect to my postgres” with ≥1 `pgsql.connections` entry → picker + password only; Settings Unveil/Hide; Update; Delete one; Remove all.
+
+---
+
+## 11c. 0.7.7–0.7.8 Per-session review dock
+
+- Agent change reviews carry `sessionId`; new chats no longer show another chat’s pending files
+- Composer dock stacks **Queued Messages** + **Files** like Cursor (shared card, equal visual weight)
+- Bar lists **pending only** — Keep (all or per-file via review) drops files off the bar; empty → dock hides
+- In-feed diff snippets stay for pending files; kept/undone previews clear
+- Steps clickable; terminal Copy snippets; plain-English permissions; workspace file mutations auto-allow
 
 ---
 

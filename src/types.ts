@@ -170,6 +170,8 @@ export interface AgentFileChange {
 export interface AgentChangeReview {
   id: string;
   turnId: string;
+  /** Chat session that produced these edits — reviews must not leak across tabs. */
+  sessionId: string;
   files: AgentFileChange[];
   subtaskId?: string;
   subtaskTitle?: string;
@@ -506,6 +508,10 @@ export type ExtensionToWebviewMessage =
       filePath?: string;
       filePaths?: string[];
       kind?: string;
+      /** Plain-English one-liner for the step / tool card. */
+      detail?: string;
+      /** Shell command when the tool is terminal/bash — shown as a copyable snippet. */
+      command?: string;
     }
   | {
       type: 'toolCallEnd';
@@ -514,6 +520,11 @@ export type ExtensionToWebviewMessage =
       status: 'success' | 'error';
       summary?: string;
       filePath?: string;
+    }
+  | {
+      type: 'sessionAgentChanges';
+      sessionId: string;
+      reviews: AgentChangeReview[];
     }
   | {
       type: 'permissionRequest';

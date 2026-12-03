@@ -152,6 +152,131 @@ function summarizeOutput(rawOutput: unknown): string | undefined {
   }
 }
 
+function extractCommand(rawInput: unknown): string | undefined {
+  if (typeof rawInput === 'string' && rawInput.trim()) {
+    return rawInput.trim();
+  }
+  if (!rawInput || typeof rawInput !== 'object') {
+    return undefined;
+  }
+  const obj = rawInput as Record<string, unknown>;
+  for (const key of ['command', 'cmd', 'script', 'shell_command', 'shellCommand']) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function extractUrl(rawInput: unknown): string | undefined {
+  if (!rawInput || typeof rawInput !== 'object') {
+    return undefined;
+  }
+  const obj = rawInput as Record<string, unknown>;
+  for (const key of ['url', 'uri', 'href', 'link']) {
+    const value = obj[key];
+    if (typeof value === 'string' && value.trim()) {
+      return value.trim();
+    }
+  }
+  return undefined;
+}
+
+function toolKindBlob(kind: string, toolName: string, title: string): string {
+  return `${kind} ${toolName} ${title}`.toLowerCase();
+}
+
+function isTerminalTool(kind: string, toolName: string, title: string): boolean {
+  const blob = toolKindBlob(kind, toolName, title);
+  return /\b(bash|terminal|shell)\b|shell[_-]?command|run[_-]?terminal|execute[_-]?command/.test(blob);
+}
+
+function formatPermissionCopy(
+  tool: Record<string, unknown>,
+  kind: string,
+  title: string,
+): { title: string; detail: string } {
+  const toolName = String(tool.name ?? '');
+  const blob = toolKindBlob(kind, toolName, title);
+  const command = extractCommand(tool.rawInput);
+  const filePath = extractFilePath(tool.rawInput, tool.locations);
+  const url = extractUrl(tool.rawInput);
+  const shortPath = filePath ? path.basename(filePath) : '';
+
+  if (/mcp|execute[-_ ]?tool/.test(blob)) {
+    return {
+      title: 'Use an external tool',
+      detail: title && title !== toolName
+        ? `Auggie wants to call “${title}”.`
+        : `Auggie wants to use the ${toolName || 'external'} tool.`,
+    };
+  }
+  if (isTerminalTool(kind, toolName, title)) {
+    return {
+      title: 'Run a terminal command',
+      detail: command
+        ? `Run in the terminal:\n${command}`
+        : 'Auggie wants to run a command in the terminal.',
+    };
+  }
+  if (/fetch|web|http|browse/.test(blob) || url) {
+    return {
+      title: 'Fetch from the web',
+      detail: url ? `Open ${url}` : 'Auggie wants to download or look up something on the web.',
+    };
+  }
+  if (/read|search|list|glob|grep|find/.test(blob) || kind === 'read' || kind === 'search') {
+    return {
+      title: shortPath ? `Read ${shortPath}` : 'Read workspace files',
+      detail: filePath
+        ? `Auggie wants to look at ${filePath}.`
+        : 'Auggie wants to search or read files in this workspace.',
+    };
+  }
+  if (/edit|write|delete|create|move|rename|patch/.test(blob)) {
+    return {
+      title: shortPath ? `Change ${shortPath}` : 'Change a workspace file',
+      detail: filePath
+        ? `Auggie wants to update ${filePath}.`
+        : 'Auggie wants to add, edit, or delete a file in this workspace.',
+    };
+  }
+  return {
+    title: title || 'Permission needed',
+    detail: command
+      ? command
+      : filePath
+        ? `Auggie wants to use ${toolName || kind || 'a tool'} on ${filePath}.`
+        : `Auggie wants to ${title || `use ${toolName || kind || 'a tool'}`}.`,
+  };
+}
+
+function formatToolDetail(
+  kind: string,
+  toolName: string,
+  title: string,
+  rawInput: unknown,
+  locations: unknown,
+): { detail?: string; command?: string } {
+  const command = extractCommand(rawInput);
+  const filePath = extractFilePath(rawInput, locations);
+  const url = extractUrl(rawInput);
+  if (isTerminalTool(kind, toolName, title) && command) {
+    return { detail: `Run: ${command}`, command };
+  }
+  if (url) {
+    return { detail: `Fetch ${url}` };
+  }
+  if (filePath) {
+    return { detail: filePath };
+  }
+  if (command) {
+    return { detail: command, command };
+  }
+  return {};
+}
+
 export class AuggieManager implements vscode.Disposable {
   private client: Auggie | null = null;
   /** Model currently configured in the live ACP session, distinct from next-turn preference. */
@@ -1027,14 +1152,21 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   private isWorkspaceFileMutation(kind: string, toolName: string, title: string): boolean {
-    const blob = `${kind} ${toolName} ${title}`.toLowerCase();
-    if (/mcp|execute[-_ ]?tool|bash|terminal|shell|command/.test(blob)) {
+    const blob = toolKindBlob(kind, toolName, title);
+    // Shell / MCP always need a prompt — never treat them as silent file edits.
+    if (/mcp|execute[-_ ]?tool|bash|terminal|shell|\bcommand\b/.test(blob)) {
       return false;
     }
     return (
       /^(edit|write|delete|create|move|rename)$/i.test(kind) ||
-      /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace|remove[_-]?file)\b/i.test(
+      /\b(edit|write|create[_-]?file|delete[_-]?file|apply[_-]?patch|str[_-]?replace|remove[_-]?file|multi[_-]?edit|overwrite|save[_-]?file)\b/i.test(
         toolName,
+      ) ||
+      /\b(edit|write|create|delete|remove|rename|move|patch|update)\b.*\b(file|folder|directory)\b/i.test(
+        blob,
+      ) ||
+      /\b(file|folder|directory)\b.*\b(edit|write|create|delete|remove|rename|move|patch|update)\b/i.test(
+        blob,
       )
     );
   }
@@ -1056,22 +1188,22 @@ export class AuggieManager implements vscode.Disposable {
         : { outcome: { outcome: 'cancelled' } };
     }
 
-    const tool = request.toolCall ?? {};
+    const tool = (request.toolCall ?? {}) as Record<string, unknown>;
     const kind = String(tool.kind ?? 'other');
-    const title = String(tool.title ?? tool.name ?? 'Tool request');
+    const rawTitle = String(tool.title ?? tool.name ?? 'Tool request');
     const toolName = String(tool.name ?? '');
     const toolKey = this.toolPermissionKey(toolName, kind);
-    const input = summarizeOutput(tool.rawInput) ?? '';
+    const copy = formatPermissionCopy(tool, kind, rawTitle);
 
     // File mutations apply in place — never prompt; Undo lives on the change tally.
-    if (this.isWorkspaceFileMutation(kind, toolName, title) && allow) {
+    if (this.isWorkspaceFileMutation(kind, toolName, rawTitle) && allow) {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
 
     // Assisted mode can quietly allow non-mutating requests if a policy asks
     // anyway. Shell and MCP execution remain interactive.
     const lowRisk = ['read', 'search', 'fetch', 'think'].includes(kind);
-    const isMcpRequest = /mcp|execute[-_ ]?tool/i.test(`${kind} ${title} ${toolName}`);
+    const isMcpRequest = /mcp|execute[-_ ]?tool/i.test(`${kind} ${rawTitle} ${toolName}`);
     if (this.settings.permissionProfile === 'assisted' && lowRisk && !isMcpRequest && allow) {
       return { outcome: { outcome: 'selected', optionId: allow.optionId } };
     }
@@ -1086,8 +1218,8 @@ export class AuggieManager implements vscode.Disposable {
       this.emit({
         type: 'permissionRequest',
         requestId,
-        title,
-        detail: input || `Auggie wants to use ${String(tool.name ?? kind)}.`,
+        title: copy.title,
+        detail: copy.detail,
         toolKey,
         options: options.map((option) => ({
           optionId: option.optionId,
@@ -1212,6 +1344,13 @@ export class AuggieManager implements vscode.Disposable {
 
         if (!this.seenToolCalls.has(toolCallId)) {
           this.seenToolCalls.add(toolCallId);
+          const toolMeta = formatToolDetail(
+            toolKind ?? '',
+            String(update.name ?? ''),
+            title,
+            update.rawInput,
+            update.locations,
+          );
           this.emit({
             type: 'toolCallStart',
             turnId,
@@ -1220,6 +1359,8 @@ export class AuggieManager implements vscode.Disposable {
             filePath,
             filePaths,
             kind: toolKind,
+            ...(toolMeta.detail ? { detail: toolMeta.detail } : {}),
+            ...(toolMeta.command ? { command: toolMeta.command } : {}),
           });
         }
 

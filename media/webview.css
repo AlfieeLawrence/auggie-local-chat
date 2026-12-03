@@ -493,6 +493,7 @@ select option.select-group-label {
 
 .tool-card {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;
@@ -733,39 +734,169 @@ select option.select-group-label {
   padding: 0;
 }
 
+.composer-dock {
+  display: none;
+  flex-direction: column;
+  gap: 0;
+  margin: 0 0 8px;
+  overflow: hidden;
+  border: 1px solid var(--auggie-border);
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--vscode-editor-background) 92%, var(--vscode-foreground));
+}
+
+.composer-dock.open {
+  display: flex;
+}
+
+.composer-dock[hidden] {
+  display: none !important;
+}
+
+.composer-dock > .queue,
+.composer-dock > .session-change-bar {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.composer-dock > .queue + .session-change-bar:not([hidden]) {
+  border-top: 1px solid var(--auggie-border);
+}
+
 .queue {
   display: none;
   flex-direction: column;
-  gap: 6px;
-  margin-bottom: 8px;
+  min-width: 0;
 }
 
-.queue.open {
+.queue.open,
+.queue:not([hidden]) {
   display: flex;
 }
 
-.queue-hint,
-.queue-text {
-  color: var(--vscode-descriptionForeground);
-  font-size: 11px;
-  line-height: 1.35;
+.queue[hidden] {
+  display: none !important;
 }
 
-.queue-item,
-.queue-actions {
+.dock-panel {
+  margin: 0;
+  min-width: 0;
+}
+
+.dock-panel-summary {
   display: flex;
   align-items: center;
   gap: 8px;
+  padding: 8px 10px;
+  list-style: none;
+  cursor: pointer;
+  user-select: none;
+}
+
+.dock-panel-summary::-webkit-details-marker {
+  display: none;
+}
+
+.dock-panel-summary::before {
+  content: '▾';
+  color: var(--vscode-descriptionForeground);
+  font-size: 10px;
+  line-height: 1;
+}
+
+.dock-panel:not([open]) > .dock-panel-summary::before {
+  content: '▸';
+}
+
+.dock-panel-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
+  margin-right: auto;
+}
+
+.dock-panel-summary strong {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+
+.dock-panel-body,
+.session-change-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 8px 10px;
+}
+
+.dock-text-btn,
+.dock-primary-btn {
+  flex: 0 0 auto;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 11px;
+  line-height: 1.3;
+  cursor: pointer;
+}
+
+.dock-text-btn {
+  border: 0;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+}
+
+.dock-text-btn:hover {
+  color: var(--vscode-foreground);
+  background: color-mix(in srgb, var(--vscode-foreground) 8%, transparent);
+}
+
+.dock-primary-btn {
+  border: 1px solid color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  background: color-mix(in srgb, var(--vscode-foreground) 10%, transparent);
+  color: var(--vscode-foreground);
+  font-weight: 600;
+}
+
+.dock-primary-btn:hover {
+  background: color-mix(in srgb, var(--vscode-foreground) 16%, transparent);
+}
+
+.queue-hint {
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  line-height: 1.35;
+  padding: 0 2px 4px;
+}
+
+.queue-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--vscode-foreground) 5%, transparent);
+}
+
+.queue-item-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
 }
 
 .queue-text {
-  flex: 1;
   min-width: 0;
+  max-height: 4.5em;
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
   color: var(--vscode-foreground);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .controls {
@@ -2336,6 +2467,13 @@ body.vscode-high-contrast .setup-logo {
   white-space: pre-wrap;
 }
 
+.permission-detail.plain {
+  font-family: var(--vscode-font-family);
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--vscode-foreground);
+}
+
 .permission-actions {
   display: flex;
   flex-wrap: wrap;
@@ -3779,12 +3917,59 @@ a.file-ref:focus-visible {
 
 .task-step {
   padding: 1px 0;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.task-step:hover,
+.task-step.open {
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
 }
 
 .task-step-status {
   display: inline-block;
   width: 16px;
   color: var(--vscode-descriptionForeground);
+}
+
+.task-step-detail {
+  margin: 4px 0 6px 16px;
+  padding: 6px 8px;
+  border-left: 2px solid var(--auggie-border);
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.task-step-detail p {
+  margin: 0 0 4px;
+}
+
+.task-step-command,
+.tool-command-block {
+  margin: 4px 0 0;
+}
+
+.task-step-command {
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--vscode-editor-background) 80%, var(--vscode-foreground));
+  font-family: var(--vscode-editor-font-family, Consolas, monospace);
+  font-size: 11px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.tool-card-detail {
+  flex: 1 1 100%;
+  width: 100%;
+  margin-top: 4px;
+}
+
+.tool-card-detail p {
+  margin: 0 0 4px;
+  color: var(--vscode-descriptionForeground);
+  font-size: 11px;
 }
 
 .task-step.success .task-step-status {
@@ -3958,6 +4143,66 @@ a.file-ref:focus-visible {
 .markdown.plain {
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.session-change-bar {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.session-change-bar[hidden] {
+  display: none !important;
+}
+
+.session-change-stats {
+  display: inline-flex;
+  gap: 6px;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-change-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.session-change-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 7px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-change-file:hover {
+  background: color-mix(in srgb, var(--vscode-foreground) 6%, transparent);
+}
+
+.session-change-file .change-file-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.session-change-file .change-file-stats {
+  display: inline-flex;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
 }
 
 .change-preview-stack {

@@ -2,7 +2,7 @@
   "name": "auggie-local-chat",
   "displayName": "Auggie Local Chat",
   "description": "Agentic chat sidebar powered by Augment Code's local auggie CLI — code edits, MCP tools, and Cosmos links without GitHub.",
-  "version": "0.7.6",
+  "version": "0.7.8",
   "publisher": "augment-local",
   "repository": {
     "type": "git",

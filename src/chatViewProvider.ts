@@ -556,7 +556,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       usage: this.usage,
       cosmos: this.cosmosSnapshot(),
       sessions: this.manager.listSessions(),
-      agentChanges: this.publicAgentChangeReviews().filter((review) => !review.subtaskId),
+      agentChanges: this.agentChangesForSession(this.manager.sessionInfo.id),
       backgroundTasks: this.backgroundTaskSummaries(),
       autoSettings: this.autoSettings,
       secrets: this.secretViews(),
@@ -991,6 +991,11 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.currentChatAuggieId = null;
         this.usage = this.ledgerSummary(null);
         this.post({ type: 'usageUpdated', usage: this.usage });
+        this.post({
+          type: 'sessionAgentChanges',
+          sessionId: this.manager.sessionInfo.id,
+          reviews: this.agentChangesForSession(this.manager.sessionInfo.id),
+        });
         break;
       }
 
@@ -2195,6 +2200,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       const review: StoredAgentChangeReview = {
         id: `${msg.turnId}-${crypto.randomUUID().slice(0, 8)}`,
         turnId: msg.turnId,
+        sessionId: backgroundTask?.manager.sessionInfo.id ?? this.manager.sessionInfo.id,
         files: changes,
         snapshotDirectory: turn.snapshotDirectory,
         subtaskId: backgroundTask?.summary.id,
@@ -2401,7 +2407,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     return {
       id: review.id,
       turnId: review.turnId,
+      sessionId: review.sessionId,
       ...(review.subtaskId ? { subtaskId: review.subtaskId, subtaskTitle: review.subtaskTitle } : {}),
+      ...(review.provisional ? { provisional: true } : {}),
       files: review.files.map((file) => {
         const previewLines = this.previewLinesFromSnapshots(file);
         return {
@@ -2416,6 +2424,20 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         };
       }),
     };
+  }
+
+  private agentChangesForSession(sessionId: string): AgentChangeReview[] {
+    const id = sessionId.trim();
+    if (!id) {
+      return [];
+    }
+    // Only pending files belong in the review dock — Keep clears them like Cursor.
+    return this.publicAgentChangeReviews().filter(
+      (review) =>
+        !review.subtaskId &&
+        review.sessionId === id &&
+        review.files.some((file) => file.status === 'pending'),
+    );
   }
 
   private clearAgentChangeProgressTimer(turnId: string): void {
@@ -2515,6 +2537,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       review: {
         id: `${turnId}-progress`,
         turnId,
+        sessionId: this.manager.sessionInfo.id,
         provisional: true,
         files,
       },
@@ -2605,8 +2628,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
   private loadAgentChangeReviews(): void {
     try {
       const parsed = JSON.parse(fs.readFileSync(this.agentChangesIndexPath, 'utf8')) as StoredAgentChangeReview[];
+      // Drop legacy global reviews (no sessionId) so they cannot leak into new chats.
       this.agentChangeReviews = Array.isArray(parsed)
-        ? parsed.filter((review) => typeof review.id === 'string' && Array.isArray(review.files)).slice(0, 12)
+        ? parsed
+            .filter(
+              (review) =>
+                typeof review.id === 'string' &&
+                typeof review.sessionId === 'string' &&
+                review.sessionId.trim().length > 0 &&
+                Array.isArray(review.files),
+            )
+            .slice(0, 12)
         : [];
     } catch {
       this.agentChangeReviews = [];
@@ -4390,6 +4422,21 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       });
       await this.pushInitState();
       return;
+    }
+    if (result.deleted.length) {
+      const deletedSet = new Set(result.deleted);
+      const kept: StoredAgentChangeReview[] = [];
+      for (const review of this.agentChangeReviews) {
+        if (deletedSet.has(review.sessionId)) {
+          this.removeAgentChangeSnapshotDirectory(review.turnId, review.snapshotDirectory);
+          continue;
+        }
+        kept.push(review);
+      }
+      if (kept.length !== this.agentChangeReviews.length) {
+        this.agentChangeReviews = kept;
+        this.persistAgentChangeReviews();
+      }
     }
     const deletedLabel =
       result.deleted.length === 1

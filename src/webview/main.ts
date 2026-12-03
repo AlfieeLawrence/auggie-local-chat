@@ -87,7 +87,20 @@ interface TurnState {
   text: string;
   thought: string;
   taskList: HTMLDetailsElement | null;
-  steps: Map<string, { item: HTMLLIElement; status: 'working' | 'success' | 'error' }>;
+  steps: Map<
+    string,
+    {
+      item: HTMLLIElement;
+      status: 'working' | 'success' | 'error';
+      title: string;
+      kind?: string;
+      filePath?: string;
+      detail?: string;
+      summary?: string;
+      command?: string;
+      card?: HTMLElement;
+    }
+  >;
   changeReviews: Map<string, AgentChangeReview>;
   modelMeta: {
     modelLabel: string;
@@ -668,14 +681,21 @@ function mountChat(): void {
   attachBtn.addEventListener('click', () => post({ type: 'pickFile' }));
 
   controls.append(modeButton, privacyToggle, modelSelect, contextMeter, attachBtn, sendBtn);
-  const queue = el('div', 'queue');
-  queue.id = 'queue';
-  inputShell.append(queue, textarea, controls);
+  inputShell.append(textarea, controls);
   const cosmosTarget = el('div', 'cosmos-target');
   cosmosTarget.id = 'cosmos-target';
   // Expert lives in the Cosmos meta row — keep the select in the DOM for sync.
   cosmosTarget.appendChild(expertSelect);
-  composer.append(chips, cosmosTarget, inputShell);
+  const composerDock = el('div', 'composer-dock');
+  composerDock.id = 'composer-dock';
+  const queue = el('div', 'queue');
+  queue.id = 'queue';
+  queue.hidden = true;
+  const sessionChangeBar = el('div', 'session-change-bar');
+  sessionChangeBar.id = 'session-change-bar';
+  sessionChangeBar.hidden = true;
+  composerDock.append(queue, sessionChangeBar);
+  composer.append(chips, cosmosTarget, composerDock, inputShell);
 
   const controlsMenu = el('div', 'controls-popover');
   controlsMenu.id = 'controls-popover';
@@ -956,6 +976,8 @@ function startNewLocalTab(): void {
     requestSurfaceChange('local');
   }
   clearFeed(true);
+  state.agentChanges = [];
+  renderSessionChangeBar();
   post({ type: 'newChat' });
 }
 
@@ -978,6 +1000,8 @@ function activateLocalTab(sessionId: string, title?: string): void {
   }
   // Switch the active tab immediately; host confirms via sessionUpdated / sessionHistory.
   state.session = { ...state.session, id };
+  state.agentChanges = [];
+  renderSessionChangeBar();
   showSessionSwitching();
   post({ type: 'openSession', sessionId: id });
   renderSessionTabs();
@@ -2133,46 +2157,80 @@ function renderQueue(): void {
   if (!host) {
     return;
   }
-  host.innerHTML = '';
+  host.replaceChildren();
   const draft = (document.getElementById('prompt') as HTMLTextAreaElement | null)?.value.trim() ?? '';
-  const visible = state.streaming || state.queue.length > 0 || Boolean(state.interruptPrompt);
+  const queued = [...state.queue];
+  if (state.interruptPrompt) {
+    queued.unshift({ id: 'interrupt', prompt: state.interruptPrompt });
+  }
+  const visible = queued.length > 0 || (state.streaming && Boolean(draft) && !state.interruptPrompt);
+  host.hidden = !visible;
   host.classList.toggle('open', visible);
+  syncComposerDock();
   if (!visible) {
     return;
   }
+
+  const details = el('details', 'dock-panel queue-panel') as HTMLDetailsElement;
+  details.open = host.dataset.open !== '0';
+  details.addEventListener('toggle', () => {
+    host.dataset.open = details.open ? '1' : '0';
+  });
+
+  const summary = el('summary', 'dock-panel-summary');
+  const count = queued.length || (draft ? 1 : 0);
+  summary.appendChild(
+    el('strong', undefined, `${count} Queued Message${count === 1 ? '' : 's'}`),
+  );
+  if (state.streaming) {
+    const stop = el('button', 'dock-text-btn', 'Stop') as HTMLButtonElement;
+    stop.type = 'button';
+    stop.title = 'Stop the current reply';
+    stop.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      post({ type: 'cancelPrompt' });
+    });
+    summary.appendChild(stop);
+  }
+  details.appendChild(summary);
+
+  const body = el('div', 'dock-panel-body');
   if (state.interruptPrompt) {
-    host.appendChild(el('div', 'queue-hint', 'Stopping the current reply, then sending.'));
-  } else if (state.streaming) {
-    host.appendChild(
-      el('div', 'queue-hint', 'Enter queues the message. Send now stops the current reply and sends it.'),
-    );
+    body.appendChild(el('div', 'queue-hint', 'Stopping the current reply, then sending.'));
   }
-  for (const item of state.queue) {
+  for (const item of queued) {
     const row = el('div', 'queue-item');
-    const text = el('span', 'queue-text', item.prompt);
-    const now = el('button', 'text-button', 'Send now') as HTMLButtonElement;
-    now.type = 'button';
-    now.addEventListener('click', () => {
-      state.queue = state.queue.filter((queued) => queued.id !== item.id);
-      interruptWith(item.prompt);
-    });
-    const remove = el('button', 'text-button', 'Remove') as HTMLButtonElement;
-    remove.type = 'button';
-    remove.addEventListener('click', () => {
-      state.queue = state.queue.filter((queued) => queued.id !== item.id);
-      renderQueue();
-    });
-    row.append(text, now, remove);
-    host.appendChild(row);
+    row.appendChild(el('div', 'queue-text', item.prompt));
+    if (item.id !== 'interrupt') {
+      const actions = el('div', 'queue-item-actions');
+      const now = el('button', 'dock-text-btn', 'Send now') as HTMLButtonElement;
+      now.type = 'button';
+      now.addEventListener('click', () => {
+        state.queue = state.queue.filter((queuedItem) => queuedItem.id !== item.id);
+        interruptWith(item.prompt);
+      });
+      const remove = el('button', 'dock-text-btn', 'Remove') as HTMLButtonElement;
+      remove.type = 'button';
+      remove.addEventListener('click', () => {
+        state.queue = state.queue.filter((queuedItem) => queuedItem.id !== item.id);
+        renderQueue();
+      });
+      actions.append(now, remove);
+      row.appendChild(actions);
+    }
+    body.appendChild(row);
   }
-  if (state.streaming && draft && !state.interruptPrompt) {
-    const actions = el('div', 'queue-actions');
-    const queueBtn = el('button', 'text-button', 'Queue') as HTMLButtonElement;
+  if (state.streaming && draft && !state.interruptPrompt && !state.queue.length) {
+    const row = el('div', 'queue-item draft');
+    row.appendChild(el('div', 'queue-text', draft));
+    const actions = el('div', 'queue-item-actions');
+    const queueBtn = el('button', 'dock-text-btn', 'Queue') as HTMLButtonElement;
     queueBtn.type = 'button';
     queueBtn.addEventListener('click', () => {
       void submit();
     });
-    const now = el('button', 'text-button', 'Send now') as HTMLButtonElement;
+    const now = el('button', 'dock-text-btn', 'Send now') as HTMLButtonElement;
     now.type = 'button';
     now.addEventListener('click', () => {
       const textarea = document.getElementById('prompt') as HTMLTextAreaElement | null;
@@ -2185,8 +2243,23 @@ function renderQueue(): void {
       interruptWith(prompt);
     });
     actions.append(queueBtn, now);
-    host.appendChild(actions);
+    row.appendChild(actions);
+    body.appendChild(row);
   }
+  details.appendChild(body);
+  host.appendChild(details);
+}
+
+function syncComposerDock(): void {
+  const dock = document.getElementById('composer-dock');
+  const queue = document.getElementById('queue');
+  const files = document.getElementById('session-change-bar');
+  if (!dock) {
+    return;
+  }
+  const open = Boolean(queue && !queue.hidden) || Boolean(files && !files.hidden);
+  dock.classList.toggle('open', open);
+  dock.hidden = !open;
 }
 
 function drainQueue(): void {
@@ -2438,8 +2511,162 @@ function appendDiffPreviewLines(host: HTMLElement, lines: AgentDiffPreviewLine[]
   host.appendChild(body);
 }
 
+function sessionReviews(includeProvisional = true): AgentChangeReview[] {
+  const sessionId = state.session.id;
+  if (!sessionId) {
+    return [];
+  }
+  return state.agentChanges.filter(
+    (review) =>
+      !review.subtaskId &&
+      review.sessionId === sessionId &&
+      (includeProvisional || !review.provisional),
+  );
+}
+
+/** Only unreviewed (pending) files — Keep/Undo remove them from the bar like Cursor. */
+function pendingSessionFiles(): Array<{
+  review: AgentChangeReview;
+  file: AgentChangeReview['files'][number];
+}> {
+  const rows: Array<{ review: AgentChangeReview; file: AgentChangeReview['files'][number] }> = [];
+  for (const review of sessionReviews(true)) {
+    for (const file of review.files) {
+      if (file.status === 'pending') {
+        rows.push({ review, file });
+      }
+    }
+  }
+  return rows;
+}
+
+function renderSessionChangeBar(): void {
+  const bar = document.getElementById('session-change-bar');
+  if (!bar || app.dataset.surface !== 'chat') {
+    return;
+  }
+  const pending = pendingSessionFiles();
+  // Latest pending row per path wins (newer turns replace older pending entries in the list).
+  const uniquePaths = new Map<string, { review: AgentChangeReview; file: AgentChangeReview['files'][number] }>();
+  for (const row of pending) {
+    uniquePaths.set(row.file.path, row);
+  }
+  const files = [...uniquePaths.values()];
+  if (!files.length) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    syncComposerDock();
+    return;
+  }
+
+  bar.hidden = false;
+  bar.replaceChildren();
+
+  const actionable = files.filter((row) => !row.review.provisional);
+  const additions = files.reduce((sum, row) => sum + (row.file.additions ?? 0), 0);
+  const deletions = files.reduce((sum, row) => sum + (row.file.deletions ?? 0), 0);
+  const fileCount = files.length;
+
+  const details = el('details', 'dock-panel files-panel') as HTMLDetailsElement;
+  details.open = bar.dataset.open !== '0';
+  details.addEventListener('toggle', () => {
+    bar.dataset.open = details.open ? '1' : '0';
+  });
+
+  const summary = el('summary', 'dock-panel-summary');
+  const titleGroup = el('span', 'dock-panel-title');
+  titleGroup.append(
+    el('strong', undefined, `${fileCount} File${fileCount === 1 ? '' : 's'}`),
+  );
+  const stats = el('span', 'session-change-stats');
+  if (additions > 0) {
+    stats.appendChild(el('span', 'change-add', `+${additions}`));
+  }
+  if (deletions > 0) {
+    stats.appendChild(el('span', 'change-del', `-${deletions}`));
+  }
+  titleGroup.appendChild(stats);
+  summary.appendChild(titleGroup);
+
+  const actions = el('div', 'session-change-actions');
+  if (actionable.length) {
+    const undoAll = el('button', 'dock-text-btn', 'Undo') as HTMLButtonElement;
+    undoAll.type = 'button';
+    undoAll.title = 'Roll back every pending change in this chat';
+    undoAll.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      const reviewIds = [...new Set(actionable.map((row) => row.review.id))];
+      for (const reviewId of reviewIds) {
+        post({ type: 'undoAgentTurn', reviewId });
+      }
+    });
+    actions.appendChild(undoAll);
+
+    const keepAll = el('button', 'dock-primary-btn', 'Keep') as HTMLButtonElement;
+    keepAll.type = 'button';
+    keepAll.title = 'Keep all pending changes — they leave this bar';
+    keepAll.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      for (const row of actionable) {
+        post({ type: 'keepAgentFile', reviewId: row.review.id, fileId: row.file.id });
+      }
+    });
+    actions.appendChild(keepAll);
+  } else if (state.streaming) {
+    const stop = el('button', 'dock-text-btn', 'Stop') as HTMLButtonElement;
+    stop.type = 'button';
+    stop.title = 'Stop the current reply';
+    stop.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      post({ type: 'cancelPrompt' });
+    });
+    actions.appendChild(stop);
+  }
+  summary.appendChild(actions);
+  details.appendChild(summary);
+
+  const list = el('div', 'session-change-list');
+  for (const row of files) {
+    const item = el('button', 'session-change-file') as HTMLButtonElement;
+    item.type = 'button';
+    item.title = row.review.provisional ? row.file.path : `Review ${row.file.path}`;
+    item.addEventListener('click', () => {
+      if (row.review.provisional) {
+        post({ type: 'openFile', path: row.file.path });
+        return;
+      }
+      post({ type: 'reviewAgentFile', reviewId: row.review.id, fileId: row.file.id });
+    });
+    item.append(
+      el('span', 'change-file-icon', fileTypeGlyph(row.file.label)),
+      el('span', 'change-file-name', row.file.label),
+    );
+    const fileStats = el('span', 'change-file-stats');
+    if (typeof row.file.additions === 'number' && row.file.additions > 0) {
+      fileStats.appendChild(el('span', 'change-add', `+${row.file.additions}`));
+    }
+    if (typeof row.file.deletions === 'number' && row.file.deletions > 0) {
+      fileStats.appendChild(el('span', 'change-del', `-${row.file.deletions}`));
+    }
+    if (!fileStats.childNodes.length) {
+      fileStats.appendChild(el('span', 'change-kind', row.file.kind));
+    }
+    item.appendChild(fileStats);
+    list.appendChild(item);
+  }
+  details.appendChild(list);
+  bar.appendChild(details);
+  syncComposerDock();
+}
+
 function renderChangePreviewStack(review: AgentChangeReview): void {
   if (app.dataset.surface !== 'chat') {
+    return;
+  }
+  if (review.sessionId && state.session.id && review.sessionId !== state.session.id) {
     return;
   }
   const turn = getOrCreateTurn(review.turnId);
@@ -2466,61 +2693,40 @@ function renderChangePreviewStack(review: AgentChangeReview): void {
   }
   stack.replaceChildren();
 
-  const pending = review.files.filter((file) => file.status === 'pending');
-  const active = review.files.filter((file) => file.status !== 'reverted');
+  // Only pending files stay visible — Keep/Undo clear them from the tally and this preview.
+  const visibleFiles = review.files.filter((file) => file.status === 'pending');
+  if (!visibleFiles.length && !review.provisional) {
+    stack.remove();
+    turn.changeReviews.delete(review.id);
+    renderSessionChangeBar();
+    return;
+  }
 
-  if (!review.provisional) {
-    const summary = el('div', 'change-preview-summary');
-    const title = el(
-      'strong',
-      undefined,
-      `${review.files.length} file${review.files.length === 1 ? '' : 's'} changed`,
-    );
-    const actions = el('div', 'change-review-actions');
-    if (active.length) {
-      const undoAll = el('button', 'change-text-btn', 'Undo All') as HTMLButtonElement;
-      undoAll.type = 'button';
-      undoAll.title = 'Roll back every file from this turn (works after Keep too)';
-      undoAll.addEventListener('click', (event) => {
-        event.stopPropagation();
-        post({ type: 'undoAgentTurn', reviewId: review.id });
-      });
-      actions.appendChild(undoAll);
-    }
-    if (pending.length) {
-      const keepAll = el('button', 'change-keep-btn', 'Keep') as HTMLButtonElement;
-      keepAll.type = 'button';
-      keepAll.title = 'Confirm these changes. You can still Undo later.';
-      keepAll.addEventListener('click', (event) => {
-        event.stopPropagation();
-        for (const file of pending) {
-          post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
-        }
-      });
-      actions.appendChild(keepAll);
-    } else if (active.length) {
-      actions.appendChild(el('span', 'change-kept-label', 'Kept'));
-    }
-    summary.append(title, actions);
-    stack.appendChild(summary);
-  } else {
+  if (review.provisional) {
     stack.appendChild(
       el(
         'div',
         'change-preview-live',
-        `Updating ${review.files.length} file${review.files.length === 1 ? '' : 's'}…`,
+        `Updating ${visibleFiles.length || review.files.length} file${
+          (visibleFiles.length || review.files.length) === 1 ? '' : 's'
+        }…`,
+      ),
+    );
+  } else {
+    stack.appendChild(
+      el(
+        'div',
+        'change-preview-summary',
+        `${visibleFiles.length} file${visibleFiles.length === 1 ? '' : 's'} changed`,
       ),
     );
   }
 
-  for (const file of review.files) {
-    const card = el(
-      'div',
-      `change-preview-card${file.status === 'reverted' ? ' reverted' : ''}`,
-    );
+  for (const file of visibleFiles) {
+    const card = el('div', 'change-preview-card');
     const header = el('button', 'change-preview-header') as HTMLButtonElement;
     header.type = 'button';
-    header.title = review.provisional ? file.path : 'Open diff';
+    header.title = review.provisional ? file.path : 'Review changes';
     header.addEventListener('click', () => {
       if (review.provisional) {
         post({ type: 'openFile', path: file.path });
@@ -2532,49 +2738,23 @@ function renderChangePreviewStack(review: AgentChangeReview): void {
     const name = el('span', 'change-file-name', file.label);
     name.title = file.path;
     const stats = el('span', 'change-file-stats');
-    if (file.status === 'reverted') {
-      stats.appendChild(el('span', 'change-undone', 'Undone'));
-    } else {
-      if (typeof file.additions === 'number' && file.additions > 0) {
-        stats.appendChild(el('span', 'change-add', `+${file.additions}`));
-      }
-      if (typeof file.deletions === 'number' && file.deletions > 0) {
-        stats.appendChild(el('span', 'change-del', `-${file.deletions}`));
-      }
-      if (!stats.childNodes.length) {
-        stats.appendChild(el('span', 'change-kind', file.kind));
-      }
+    if (typeof file.additions === 'number' && file.additions > 0) {
+      stats.appendChild(el('span', 'change-add', `+${file.additions}`));
+    }
+    if (typeof file.deletions === 'number' && file.deletions > 0) {
+      stats.appendChild(el('span', 'change-del', `-${file.deletions}`));
+    }
+    if (!stats.childNodes.length) {
+      stats.appendChild(el('span', 'change-kind', file.kind));
     }
     header.append(icon, name, stats);
-
-    if (!review.provisional && file.status !== 'reverted') {
-      const rowActions = el('span', 'change-file-actions open');
-      if (file.status === 'pending') {
-        const keep = el('button', 'change-text-btn', 'Keep') as HTMLButtonElement;
-        keep.type = 'button';
-        keep.addEventListener('click', (event) => {
-          event.stopPropagation();
-          post({ type: 'keepAgentFile', reviewId: review.id, fileId: file.id });
-        });
-        rowActions.appendChild(keep);
-      }
-      const undo = el('button', 'change-text-btn', 'Undo') as HTMLButtonElement;
-      undo.type = 'button';
-      undo.title = 'Roll this file back to before the turn';
-      undo.addEventListener('click', (event) => {
-        event.stopPropagation();
-        post({ type: 'undoAgentFile', reviewId: review.id, fileId: file.id });
-      });
-      rowActions.appendChild(undo);
-      header.appendChild(rowActions);
-    }
-
     card.appendChild(header);
-    if (file.previewLines?.length && file.status !== 'reverted') {
+    if (file.previewLines?.length) {
       appendDiffPreviewLines(card, file.previewLines);
     }
     stack.appendChild(card);
   }
+  renderSessionChangeBar();
   scrollFeed();
 }
 
@@ -2594,15 +2774,89 @@ function ensureTaskList(turn: TurnState): HTMLDetailsElement {
   return turn.taskList;
 }
 
-function addTaskStep(turn: TurnState, id: string, title: string): void {
+function addTaskStep(
+  turn: TurnState,
+  id: string,
+  title: string,
+  meta?: {
+    kind?: string;
+    filePath?: string;
+    detail?: string;
+    command?: string;
+    card?: HTMLElement;
+  },
+): void {
   if (turn.steps.has(id)) {
     return;
   }
   const list = ensureTaskList(turn).querySelector('.task-steps')!;
   const item = el('li', 'task-step working') as HTMLLIElement;
+  item.tabIndex = 0;
+  item.title = 'Show what this step did';
   item.append(el('span', 'task-step-status', '◌'), el('span', 'task-step-title', title));
+  const detailHost = el('div', 'task-step-detail');
+  detailHost.hidden = true;
+  item.appendChild(detailHost);
   list.appendChild(item);
-  turn.steps.set(id, { item, status: 'working' });
+
+  const step = {
+    item,
+    status: 'working' as const,
+    title,
+    kind: meta?.kind,
+    filePath: meta?.filePath,
+    detail: meta?.detail,
+    command: meta?.command,
+    card: meta?.card,
+  };
+  turn.steps.set(id, step);
+
+  const paintDetail = (): void => {
+    detailHost.replaceChildren();
+    const lines: string[] = [];
+    if (step.detail) {
+      lines.push(step.detail);
+    }
+    if (step.summary && step.summary !== step.detail && step.summary !== step.title) {
+      lines.push(step.summary);
+    }
+    if (step.filePath && !lines.some((line) => line.includes(step.filePath!))) {
+      lines.push(step.filePath);
+    }
+    if (!lines.length && !step.command) {
+      detailHost.appendChild(el('p', undefined, 'No extra detail for this step.'));
+      return;
+    }
+    for (const line of lines) {
+      detailHost.appendChild(el('p', undefined, line));
+    }
+    if (step.command) {
+      const pre = el('pre', 'task-step-command', step.command);
+      detailHost.appendChild(pre);
+    }
+  };
+
+  const toggleDetail = (): void => {
+    paintDetail();
+    detailHost.hidden = !detailHost.hidden;
+    item.classList.toggle('open', !detailHost.hidden);
+    step.card?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    const cardDetail = step.card?.querySelector<HTMLElement>('.tool-card-detail');
+    if (cardDetail && !detailHost.hidden) {
+      cardDetail.hidden = false;
+    }
+  };
+  item.addEventListener('click', (event) => {
+    event.preventDefault();
+    toggleDetail();
+  });
+  item.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter' || event.key === ' ') {
+      event.preventDefault();
+      toggleDetail();
+    }
+  });
+
   const summary = turn.taskList?.querySelector('summary');
   if (summary) {
     summary.textContent = `Steps · ${turn.steps.size}`;
@@ -2612,17 +2866,42 @@ function addTaskStep(turn: TurnState, id: string, title: string): void {
   }
 }
 
-function finishTaskStep(turn: TurnState | undefined, id: string, status: 'success' | 'error'): void {
+function finishTaskStep(
+  turn: TurnState | undefined,
+  id: string,
+  status: 'success' | 'error',
+  summary?: string,
+  filePath?: string,
+): void {
   const step = turn?.steps.get(id);
   if (!step) {
     return;
   }
   step.status = status;
+  if (summary) {
+    step.summary = summary;
+  }
+  if (filePath) {
+    step.filePath = filePath;
+  }
   step.item.classList.remove('working');
   step.item.classList.add(status);
   const marker = step.item.querySelector('.task-step-status');
   if (marker) {
     marker.textContent = status === 'success' ? '✓' : '×';
+  }
+  const cardDetail = step.card?.querySelector<HTMLElement>('.tool-card-detail');
+  if (cardDetail && (step.summary || step.detail || step.command)) {
+    cardDetail.replaceChildren();
+    if (step.detail) {
+      cardDetail.appendChild(el('p', undefined, step.detail));
+    }
+    if (step.summary && step.summary !== step.detail) {
+      cardDetail.appendChild(el('p', undefined, step.summary.slice(0, 500)));
+    }
+    if (step.command) {
+      cardDetail.appendChild(el('pre', 'task-step-command', step.command));
+    }
   }
 }
 
@@ -2669,7 +2948,9 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (msg.sessions) {
         state.sessions = msg.sessions;
       }
-      state.agentChanges = msg.agentChanges ?? [];
+      state.agentChanges = (msg.agentChanges ?? []).filter(
+        (review) => !review.sessionId || review.sessionId === msg.session.id,
+      );
       state.backgroundTasks = msg.backgroundTasks ?? [];
       state.autoSettings = msg.autoSettings ?? { ...DEFAULT_AUTO_SETTINGS };
       state.secrets = msg.secrets ?? [];
@@ -2689,9 +2970,13 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       renderBackgroundTasks();
       if (state.auth.phase === 'ok') {
         for (const review of state.agentChanges) {
-          renderChangeReview(review);
+          if (review.files.some((file) => file.status === 'pending')) {
+            renderChangeReview(review);
+          }
         }
       }
+      renderSessionChangeBar();
+      renderQueue();
       break;
 
     case 'authUpdated':
@@ -2813,6 +3098,18 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       }
       // Keep last known context meter; host will push contextUsage when available.
       updateContextMeter();
+      state.agentChanges = state.agentChanges.filter(
+        (review) => !review.sessionId || review.sessionId === msg.session.id,
+      );
+      renderSessionChangeBar();
+      break;
+
+    case 'sessionAgentChanges':
+      if (msg.sessionId !== state.session.id) {
+        break;
+      }
+      state.agentChanges = msg.reviews;
+      renderSessionChangeBar();
       break;
 
     case 'activeFileChanged':
@@ -2910,16 +3207,27 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       break;
 
     case 'agentChangesReady':
+      if (msg.review.sessionId && msg.review.sessionId !== state.session.id) {
+        break;
+      }
       state.agentChanges = [
         msg.review,
         ...state.agentChanges.filter((review) => review.id !== msg.review.id && !review.provisional),
       ].slice(0, 12);
       renderChangeReview(msg.review);
+      renderSessionChangeBar();
       setComposerEnabled(state.auth.phase === 'ok');
       renderQueue();
       break;
 
     case 'agentChangeProgress':
+      if (msg.review.sessionId && msg.review.sessionId !== state.session.id) {
+        break;
+      }
+      state.agentChanges = [
+        msg.review,
+        ...state.agentChanges.filter((review) => review.id !== msg.review.id),
+      ];
       renderChangePreviewStack(msg.review);
       break;
 
@@ -2928,10 +3236,17 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       const file = review?.files.find((item) => item.id === msg.fileId);
       if (review && file) {
         file.status = msg.status;
-        renderChangeReview(review);
+        // Drop fully resolved reviews from the session tally so Keep clears the bar.
+        if (review.files.every((item) => item.status !== 'pending')) {
+          state.agentChanges = state.agentChanges.filter((item) => item.id !== review.id);
+          document.querySelector(`[data-review-id="${review.id}"]`)?.remove();
+        } else {
+          renderChangeReview(review);
+        }
       }
+      renderSessionChangeBar();
       setComposerEnabled(state.auth.phase === 'ok');
-      if (!state.agentChanges.some((item) => item.files.some((change) => change.status === 'pending'))) {
+      if (!pendingSessionFiles().length) {
         drainQueue();
       }
       renderQueue();
@@ -2976,6 +3291,37 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
         link.addEventListener('click', () => post({ type: 'openFile', path: msg.filePath! }));
         card.appendChild(link);
       }
+      const detail = el('div', 'tool-card-detail');
+      detail.hidden = true;
+      if (msg.detail) {
+        detail.appendChild(el('p', undefined, msg.detail));
+      }
+      if (msg.command) {
+        const block = el('div', 'code-block tool-command-block');
+        const header = el('div', 'code-block-header');
+        header.appendChild(el('span', 'lang', 'bash'));
+        const copyBtn = el('button', undefined, 'Copy') as HTMLButtonElement;
+        copyBtn.type = 'button';
+        copyBtn.addEventListener('click', async () => {
+          try {
+            await navigator.clipboard.writeText(msg.command!);
+            copyBtn.textContent = 'Copied';
+            setTimeout(() => {
+              copyBtn.textContent = 'Copy';
+            }, 1200);
+          } catch {
+            copyBtn.textContent = 'Failed';
+          }
+        });
+        header.appendChild(copyBtn);
+        const pre = el('pre');
+        const code = el('code', 'language-bash', msg.command);
+        pre.appendChild(code);
+        block.append(header, pre);
+        detail.appendChild(block);
+        detail.hidden = false;
+      }
+      card.appendChild(detail);
       // Insert tools before markdown if present
       if (turn.markdownEl) {
         turn.root.insertBefore(card, turn.markdownEl);
@@ -2983,7 +3329,13 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
         turn.root.appendChild(card);
       }
       turn.tools.set(msg.toolCallId, card);
-      addTaskStep(turn, msg.toolCallId, msg.title);
+      addTaskStep(turn, msg.toolCallId, msg.title, {
+        kind: msg.kind,
+        filePath: msg.filePath,
+        detail: msg.detail,
+        command: msg.command,
+        card,
+      });
       scrollFeed();
       break;
     }
@@ -2994,7 +3346,7 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (!card) {
         break;
       }
-      finishTaskStep(turn, msg.toolCallId, msg.status);
+      finishTaskStep(turn, msg.toolCallId, msg.status, msg.summary, msg.filePath);
       const status = card.querySelector('.status');
       if (status) {
         status.classList.remove('spin');
@@ -3018,7 +3370,13 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       card.setAttribute('aria-label', `${msg.title} approval request`);
       card.append(el('div', 'permission-icon', '!'), el('div', 'permission-copy'));
       const copy = card.querySelector('.permission-copy')!;
-      copy.append(el('strong', undefined, msg.title), el('pre', 'permission-detail', msg.detail));
+      const detailLooksRaw = /^\s*[{\[]/.test(msg.detail.trim());
+      copy.append(
+        el('strong', undefined, msg.title),
+        detailLooksRaw
+          ? el('pre', 'permission-detail', msg.detail)
+          : el('p', 'permission-detail plain', msg.detail),
+      );
       const allowOnce = msg.options.find((option) => option.kind === 'allow_once');
       const allowAlways = msg.options.find((option) => option.kind === 'allow_always');
       const rejectOnce = msg.options.find((option) => option.kind === 'reject_once');
@@ -4118,6 +4476,7 @@ function showSessionHistory(messages: Array<{ role: 'user' | 'assistant'; text: 
   state.turns.clear();
   if (!messages.length) {
     clearFeed(true);
+    renderSessionChangeBar();
     return;
   }
 
@@ -4543,12 +4902,13 @@ function renderSurfaceChrome(): void {
   renderModelMenu();
   renderSessionTabs();
   const prompt = document.getElementById('prompt') as HTMLTextAreaElement | null;
-  if (prompt && !state.agentChanges.some((review) => review.files.some((file) => file.status === 'pending'))) {
+  if (prompt && !pendingSessionFiles().length) {
     prompt.placeholder =
       state.surface === 'cosmos'
         ? 'Message this Cosmos session…'
         : 'Ask Auggie anything…';
   }
+  renderSessionChangeBar();
 }
 
 function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
@@ -4562,6 +4922,7 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
   // Don't carry the previous surface's transcript into the other pane.
   clearFeed(true);
   state.agentChanges = [];
+  renderSessionChangeBar();
   renderSurfaceChrome();
   renderChips();
   renderHistoryMenu();
