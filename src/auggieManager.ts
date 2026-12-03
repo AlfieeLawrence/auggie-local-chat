@@ -154,6 +154,8 @@ export class AuggieManager implements vscode.Disposable {
   private client: Auggie | null = null;
   /** Model currently configured in the live ACP session, distinct from next-turn preference. */
   private clientModel: string | null = null;
+  /** Cosmos agent id the live ACP client was started with (`--cloud-agent`). */
+  private clientCloudAgentId: string | null = null;
   private initPromise: Promise<void> | null = null;
   /** Serializes close/create so overlapping restarts do not kill a fresh ACP session. */
   private lifecycleQueue: Promise<void> = Promise.resolve();
@@ -227,6 +229,11 @@ export class AuggieManager implements vscode.Disposable {
     const runtimeClient = this.client as { sessionId?: string | null } | null;
     const id = runtimeClient?.sessionId;
     return typeof id === 'string' && id.trim() ? id.trim() : null;
+  }
+
+  /** Agent id passed as `--cloud-agent` when this client was started (null if Local / unbound). */
+  get boundCosmosAgentId(): string | null {
+    return this.client && this.clientCloudAgentId ? this.clientCloudAgentId : null;
   }
 
   get contextUsage() {
@@ -685,7 +692,18 @@ export class AuggieManager implements vscode.Disposable {
   }
 
   private buildCliArgs(): string[] {
-    const args: string[] = [];
+    // Cosmos: bind one existing website session only. No bare `--cloud`, no Local
+    // rules/MCP/git-identity preamble — those would diverge from the web chat.
+    if (this.settings.cloudMode) {
+      const agentId = this.settings.cosmosAgentId?.trim() ?? '';
+      if (!agentId) {
+        // Caller must create+bind before createClient; never spawn anonymous cloud sessions.
+        return ['--no-cloud'];
+      }
+      return ['--cloud-agent', agentId];
+    }
+
+    const args: string[] = ['--no-cloud'];
     for (const ws of this.extraWorkspaces) {
       args.push('--add-workspace', ws);
     }
@@ -729,14 +747,6 @@ export class AuggieManager implements vscode.Disposable {
     // command still requires explicit approval even under Allow All.
     if (this.settings.sandboxTerminal) {
       askPermission('bash');
-    }
-
-    // Never bare `--cloud` — that creates a new website session on every reconnect.
-    // Cosmos must bind an existing agent id; Local stays --no-cloud.
-    if (this.settings.cloudMode && this.settings.cosmosAgentId?.trim()) {
-      args.push('--cloud-agent', this.settings.cosmosAgentId.trim());
-    } else {
-      args.push('--no-cloud');
     }
 
     if (
@@ -800,29 +810,43 @@ export class AuggieManager implements vscode.Disposable {
     });
 
     try {
-      const tools = await createVscodeTools({
-        moveSession: (folderPath) =>
-          this.moveSession
-            ? this.moveSession(folderPath)
-            : Promise.resolve('Workspace move is not wired up.'),
-        shareFile: (filePath) =>
-          this.shareFile
-            ? this.shareFile(filePath)
-            : Promise.resolve('Pinning a file is not available.'),
-        spawnSubtask: this.spawnSubtask,
-        getSubtaskStatus: this.getSubtaskStatus,
-      });
+      const cloudAgentId = this.settings.cloudMode
+        ? this.settings.cosmosAgentId?.trim() || ''
+        : '';
+      if (this.settings.cloudMode && !cloudAgentId) {
+        this.emit({
+          type: 'clientStatus',
+          ready: false,
+          message: 'No Cosmos session is bound yet. Send a message to create one.',
+        });
+        return;
+      }
+
       const startupModel = isVirtualAutoModel(this.settings.model) ? undefined : this.settings.model || undefined;
       const options: Record<string, unknown> = {
         auggiePath: resolveAuggiePath(this.settings.auggiePath || 'auggie'),
-        allowIndexing: Boolean(root),
+        allowIndexing: Boolean(root) && !this.settings.cloudMode,
         cliArgs: this.buildCliArgs(),
       };
       if (startupModel) {
         options.model = startupModel;
       }
-      // AI SDK tool objects — typed loosely across ai package versions.
-      options.tools = tools as never;
+      // Local-only IDE tools. Cosmos Experts already have their own cloud tools.
+      if (!this.settings.cloudMode) {
+        const tools = await createVscodeTools({
+          moveSession: (folderPath) =>
+            this.moveSession
+              ? this.moveSession(folderPath)
+              : Promise.resolve('Workspace move is not wired up.'),
+          shareFile: (filePath) =>
+            this.shareFile
+              ? this.shareFile(filePath)
+              : Promise.resolve('Pinning a file is not available.'),
+          spawnSubtask: this.spawnSubtask,
+          getSubtaskStatus: this.getSubtaskStatus,
+        });
+        options.tools = tools as never;
+      }
 
       options.workspaceRoot = root ?? auggieNoWorkspaceDirectory();
       if (this.settings.apiUrl?.trim()) {
@@ -846,15 +870,19 @@ export class AuggieManager implements vscode.Disposable {
 
       this.client = client;
       this.clientModel = startupModel ?? this.settings.model;
+      this.clientCloudAgentId = cloudAgentId || null;
       this.lastInitError = '';
       this.emit({
         type: 'clientStatus',
         ready: true,
-        message: 'Auggie ready — chat to explore and edit your workspace.',
+        message: cloudAgentId
+          ? `Cosmos session ${cloudAgentId.slice(0, 8)}… bound — messages stay on that web chat.`
+          : 'Auggie ready — chat to explore and edit your workspace.',
       });
     } catch (err) {
       const message = this.formatInitError(err);
       this.client = null;
+      this.clientCloudAgentId = null;
       this.emit({ type: 'clientStatus', ready: false, message });
       // Only surface a chat banner once per distinct failure — status already shows it.
       if (message !== this.lastInitError) {
@@ -1353,6 +1381,7 @@ export class AuggieManager implements vscode.Disposable {
     const c = this.client;
     this.client = null;
     this.clientModel = null;
+    this.clientCloudAgentId = null;
     for (const pending of this.pendingPermissions.values()) {
       pending.resolve(null);
     }

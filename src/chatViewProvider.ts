@@ -3411,12 +3411,14 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * Creates via CLI (with location) when needed — never bare `--cloud`.
    */
   private async ensureBoundCosmosSession(): Promise<boolean> {
-    if (this.cosmosAgentId.trim()) {
+    const agentId = this.cosmosAgentId.trim();
+    if (agentId) {
       this.syncRuntime();
-      if (!this.manager.isReady) {
-        await this.manager.ensureClient();
+      // Rebind if the live client is missing or attached to a different website session.
+      if (!this.manager.isReady || this.manager.boundCosmosAgentId !== agentId) {
+        await this.manager.restart();
       }
-      return this.manager.isReady;
+      return this.manager.isReady && this.manager.boundCosmosAgentId === agentId;
     }
     if (this.experts.length === 0) {
       await this.refreshCosmos();
