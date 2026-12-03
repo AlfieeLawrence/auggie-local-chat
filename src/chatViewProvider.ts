@@ -786,16 +786,19 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
 
       case 'sendPrompt': {
+        const rejectPrompt = (message: string): void => {
+          this.post({ type: 'promptRejected', message });
+          this.post({ type: 'error', message });
+        };
         if (this.auth.phase !== 'ok') {
-          this.post({
-            type: 'error',
-            message: 'Finish CLI install and sign-in before chatting.',
-          });
+          rejectPrompt('Finish CLI install and sign-in before chatting.');
           break;
         }
         if (this.surface === 'cosmos') {
           const bound = await this.ensureBoundCosmosSession();
           if (!bound) {
+            // ensureBoundCosmosSession posts the specific error; this only unlocks the composer.
+            this.post({ type: 'promptRejected' });
             break;
           }
         }
@@ -832,14 +835,12 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
             ? this.routeForCosmosTurn()
             : this.routeForTurn(expanded.prompt, attachments);
         if (route.blocked || !route.modelId) {
-          this.post({
-            type: 'error',
-            message:
-              route.routeReason ??
+          rejectPrompt(
+            route.routeReason ??
               (this.surface === 'cosmos'
                 ? 'Pick a fixed model for Cosmos (Auto is Local-only).'
                 : 'All Auto models are disabled in Settings. Enable at least one model in Auto Routing or select a fixed model.'),
-          });
+          );
           break;
         }
         const temporaryImages = attachments
@@ -848,6 +849,9 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         this.activeParentTask = expanded.prompt;
         try {
           await this.manager.sendPrompt(expanded.prompt, attachments, route);
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          rejectPrompt(`Could not send message: ${message}`);
         } finally {
           this.activeParentTask = '';
           for (const imagePath of temporaryImages) {
@@ -978,11 +982,17 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       }
 
       case 'openSession': {
+        this.releaseEscalationHold();
         if (this.manager.isTurning) {
           await this.manager.cancel();
         }
-        const opened = await this.manager.openSession(msg.sessionId);
+        const opened = await this.manager.openSession(msg.sessionId, { forceClient: true });
         if (!opened) {
+          this.post({
+            type: 'sessionSwitchFailed',
+            sessionId: msg.sessionId,
+            message: 'That saved session could not be opened.',
+          });
           this.post({ type: 'notice', message: 'That saved session could not be opened.' });
           await this.pushInitState();
           break;
@@ -1140,7 +1150,7 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
         break;
 
       case 'setSurface':
-        await this.showSurface(msg.surface);
+        await this.showSurface(msg.surface, msg.sessionId);
         break;
 
       case 'setCosmosEnvironment':
@@ -3759,7 +3769,18 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
     await this.bringChatToLocal();
   }
 
-  private async showSurface(surface: 'local' | 'cosmos'): Promise<void> {
+  private async showSurface(surface: 'local' | 'cosmos', sessionId?: string): Promise<void> {
+    // Drop in-flight Local/Cosmos turns so the webview cannot stay stuck "streaming"
+    // (which queues sends) after a surface switch.
+    this.releaseEscalationHold();
+    if (this.manager.isTurning) {
+      try {
+        await this.manager.cancel();
+      } catch {
+        // Best effort — restart below rebinds ACP either way.
+      }
+    }
+
     this.surface = surface;
     this.cloudMode = surface === 'cosmos';
     this.pendingCosmos = false;
@@ -3770,19 +3791,68 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
       this.ensureConcreteModelForCosmos();
     }
     this.syncRuntime();
-    this.post({ type: 'sessionHistory', messages: [] });
+
+    const activeSessionId = this.manager.sessionInfo.id;
+    // Always tag history clears so a late empty payload cannot wipe another tab.
+    this.post({ type: 'sessionHistory', sessionId: activeSessionId, messages: [] });
+
     if (this.auth.phase === 'ok') {
       if (surface === 'cosmos') {
         void this.refreshCosmos();
+        const modelId = this.ensureConcreteModelForCosmos();
+        if (!modelId) {
+          this.post({
+            type: 'notice',
+            message: 'Pick a fixed model for Cosmos (Auto is Local-only), then send a message.',
+          });
+        }
+        this.syncRuntime();
         if (this.cosmosAgentId.trim()) {
-          await this.manager.restart();
+          try {
+            await this.manager.restart();
+          } catch (err) {
+            const message = err instanceof Error ? err.message : String(err);
+            this.post({
+              type: 'error',
+              message: `Could not reconnect Cosmos: ${message}`,
+            });
+          }
+          if (!this.manager.isReady) {
+            this.post({
+              type: 'notice',
+              message:
+                'Cosmos is open but not bound yet. Send a message to retry, or pick the chat from History.',
+            });
+          }
         } else {
           await this.manager.disconnect(
             'Ready — send a message to start one Cosmos session in the selected location.',
           );
         }
       } else {
-        await this.manager.restart();
+        const targetId = sessionId?.trim() || activeSessionId;
+        if (targetId && targetId !== this.manager.sessionInfo.id) {
+          const opened = await this.manager.openSession(targetId, { forceClient: true });
+          if (!opened) {
+            this.post({
+              type: 'sessionSwitchFailed',
+              sessionId: targetId,
+              message: 'That saved session could not be opened.',
+            });
+            // Fall back to rebinding the previous journal so Local is not left empty.
+            await this.manager.restart();
+            this.manager.replaySessionUi();
+          }
+        } else {
+          await this.manager.restart();
+          // Webview cleared the feed on surface change — republish this chat's transcript.
+          this.manager.replaySessionUi();
+        }
+        this.post({
+          type: 'sessionAgentChanges',
+          sessionId: this.manager.sessionInfo.id,
+          reviews: this.agentChangesForSession(this.manager.sessionInfo.id),
+        });
       }
     }
     await this.pushInitState();
@@ -3797,14 +3867,41 @@ export class ChatViewProvider implements vscode.WebviewViewProvider, vscode.Disp
    * Creates via CLI (with location) when needed — never bare `--cloud`.
    */
   private async ensureBoundCosmosSession(): Promise<boolean> {
+    // Cosmos ACP rejects virtual Auto ids — pin a concrete model before any rebind.
+    const modelId = this.ensureConcreteModelForCosmos();
+    if (!modelId) {
+      this.post({
+        type: 'error',
+        message: 'Pick a fixed model for Cosmos (Auto is Local-only).',
+      });
+      return false;
+    }
+
     const agentId = this.cosmosAgentId.trim();
     if (agentId) {
       this.syncRuntime();
       // Rebind if the live client is missing or attached to a different website session.
       if (!this.manager.isReady || this.manager.boundCosmosAgentId !== agentId) {
-        await this.manager.restart();
+        try {
+          await this.manager.restart();
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          this.post({
+            type: 'error',
+            message: `Could not reconnect to Cosmos session: ${message}`,
+          });
+          return false;
+        }
       }
-      return this.manager.isReady && this.manager.boundCosmosAgentId === agentId;
+      if (!this.manager.isReady || this.manager.boundCosmosAgentId !== agentId) {
+        this.post({
+          type: 'error',
+          message:
+            'Cosmos session is not bound. Open it from History, or start a new chat after picking an expert and file location.',
+        });
+        return false;
+      }
+      return true;
     }
     if (this.experts.length === 0) {
       await this.refreshCosmos();

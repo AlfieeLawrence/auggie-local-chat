@@ -391,7 +391,7 @@ export type WebviewToExtensionMessage =
   | { type: 'chooseDefaultModel' }
   | { type: 'openSettings' }
   | { type: 'openControlPanel' }
-  | { type: 'setSurface'; surface: 'local' | 'cosmos' }
+  | { type: 'setSurface'; surface: 'local' | 'cosmos'; sessionId?: string }
   | { type: 'setCosmosEnvironment'; environmentId: string }
   | { type: 'setCosmosProject'; projectId: string }
   | { type: 'createCosmosEnvironment' }
@@ -493,6 +493,9 @@ export type ExtensionToWebviewMessage =
       /** When set, webview ignores the payload if the user already switched away. */
       sessionId?: string;
     }
+  | { type: 'sessionSwitchFailed'; sessionId?: string; message?: string }
+  /** Host rejected a send before turnStart — webview must clear streaming/queue. */
+  | { type: 'promptRejected'; message?: string }
   | { type: 'notice'; message: string }
   | { type: 'showStatusCard' }
   | { type: 'userEcho'; text: string }

@@ -505,9 +505,11 @@ export class AuggieManager implements vscode.Disposable {
       return;
     }
     await this.enqueueLifecycle(async () => {
-      if (this.disposed || this.client || this.cancelRequested) {
+      if (this.disposed || this.client) {
         return;
       }
+      // A prior Stop/surface switch may have left cancelRequested set — allow rebind.
+      this.cancelRequested = false;
       if (!this.initPromise) {
         this.initPromise = this.withTimeout(this.createClient(), 25000, 'Starting Auggie').finally(() => {
           this.initPromise = null;
@@ -520,9 +522,11 @@ export class AuggieManager implements vscode.Disposable {
   async restart(): Promise<void> {
     await this.enqueueLifecycle(async () => {
       await this.closeClient();
-      if (this.disposed || this.cancelRequested) {
+      if (this.disposed) {
         return;
       }
+      // Stop/surface switch sets cancelRequested; clear so ACP can come back.
+      this.cancelRequested = false;
       if (!this.initPromise) {
         this.initPromise = this.withTimeout(this.createClient(), 25000, 'Restarting Auggie').finally(() => {
           this.initPromise = null;
@@ -828,13 +832,29 @@ export class AuggieManager implements vscode.Disposable {
     return { deleted, failed };
   }
 
-  async openSession(id: string): Promise<boolean> {
+  async openSession(id: string, options?: { forceClient?: boolean }): Promise<boolean> {
     const directory = resolveSessionDirectory(this.settings.sessionStorageRoot, id);
-    if (!directory || !fs.existsSync(directory) || this.turning) {
+    if (!directory || !fs.existsSync(directory)) {
       return false;
+    }
+    // Never leave openSession blocked forever behind a wedged turn.
+    if (this.turning) {
+      try {
+        await this.cancel();
+      } catch {
+        this.turning = false;
+        this.currentTurnId = null;
+      }
     }
     if (this.journal.id === id) {
       this.emitSessionUi(this.journal.replay());
+      if (options?.forceClient || !this.isReady) {
+        try {
+          await this.ensureClient();
+        } catch {
+          return false;
+        }
+      }
       return true;
     }
     try {
@@ -854,8 +874,9 @@ export class AuggieManager implements vscode.Disposable {
         if (this.disposed) {
           return;
         }
+        this.cancelRequested = false;
         // Transcript already painted; restart ACP for follow-up turns without blocking first paint.
-        this.initPromise = this.createClient().finally(() => {
+        this.initPromise = this.withTimeout(this.createClient(), 25000, 'Opening session').finally(() => {
           this.initPromise = null;
         });
         await this.initPromise;
@@ -864,6 +885,11 @@ export class AuggieManager implements vscode.Disposable {
       return false;
     }
     return true;
+  }
+
+  /** Re-publish the current journal transcript without changing sessions. */
+  replaySessionUi(): void {
+    this.emitSessionUi(this.journal.replay());
   }
 
   private emitSessionUi(messages: Array<{ role: 'user' | 'assistant'; text: string }>): void {
@@ -1666,6 +1692,9 @@ export class AuggieManager implements vscode.Disposable {
       this.turning = false;
       this.currentTurnId = null;
     }
+    // Allow the next restart/openSession/ensureClient after Stop — otherwise Local↔Cosmos
+    // and tab switches leave ACP disconnected until a full window reload.
+    this.cancelRequested = false;
   }
 
   private async closeClient(): Promise<void> {

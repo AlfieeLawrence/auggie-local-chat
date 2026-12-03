@@ -189,6 +189,8 @@ const state = {
   /** Local chats open as Cursor-style tabs (switch via openSession). */
   openLocalTabs: [] as Array<{ id: string; title: string }>,
   surfaceTransitioning: false,
+  /** After Local↔Cosmos (or a failed switch), force openSession even for the same tab id. */
+  needsSessionResync: false,
   settingsModelOpen: false,
   autoSettings: { ...DEFAULT_AUTO_SETTINGS } as AutoSettings,
   sessions: [] as Array<{
@@ -856,6 +858,7 @@ function renderModelMenu(): void {
   const models = availableModels();
   const showAuto = state.surface === 'local';
   // Cosmos cannot show Auto — fall back to a concrete catalog model for the control.
+  // Host pins runtimeModel via ensureConcreteModelForCosmos; keep Auto as the saved Local preference.
   let displayModel = state.model;
   if (!showAuto && isAutoModelId(displayModel)) {
     displayModel = models[0]?.id ?? '';
@@ -972,6 +975,8 @@ function dropBlankTabIfUnused(sessionId: string, keepId?: string): void {
 }
 
 function startNewLocalTab(): void {
+  resetComposerBusyState();
+  state.needsSessionResync = false;
   if (state.surface !== 'local') {
     requestSurfaceChange('local');
   }
@@ -979,6 +984,20 @@ function startNewLocalTab(): void {
   state.agentChanges = [];
   renderSessionChangeBar();
   post({ type: 'newChat' });
+}
+
+function isSessionSwitchingUi(): boolean {
+  return Boolean(document.getElementById('feed')?.querySelector('.session-switching'));
+}
+
+function resetComposerBusyState(): void {
+  state.streaming = false;
+  state.escalationHold = false;
+  state.queue = [];
+  state.interruptPrompt = null;
+  setStreaming(false);
+  renderQueue();
+  setComposerEnabled(state.auth.phase === 'ok');
 }
 
 function activateLocalTab(sessionId: string, title?: string): void {
@@ -991,16 +1010,32 @@ function activateLocalTab(sessionId: string, title?: string): void {
     dropBlankTabIfUnused(leavingId, id);
   }
   ensureLocalTab(id, title);
+
+  // Switching from Cosmos: host showSurface rebinds Local ACP and opens the target session
+  // in one serialized path — avoid racing a parallel openSession against restart().
   if (state.surface !== 'local') {
-    requestSurfaceChange('local');
-  }
-  if (id === state.session.id) {
+    state.session = { ...state.session, id };
+    state.agentChanges = [];
+    state.needsSessionResync = true;
+    resetComposerBusyState();
+    renderSessionChangeBar();
+    showSessionSwitching();
+    requestSurfaceChange('local', id);
     renderSessionTabs();
     return;
   }
+
+  const sameSession = id === state.session.id;
+  if (sameSession && !state.needsSessionResync && !isSessionSwitchingUi()) {
+    renderSessionTabs();
+    return;
+  }
+
   // Switch the active tab immediately; host confirms via sessionUpdated / sessionHistory.
+  state.needsSessionResync = false;
   state.session = { ...state.session, id };
   state.agentChanges = [];
+  resetComposerBusyState();
   renderSessionChangeBar();
   showSessionSwitching();
   post({ type: 'openSession', sessionId: id });
@@ -1027,6 +1062,14 @@ function closeLocalTab(sessionId: string): void {
     activateLocalTab(next.id);
     return;
   }
+  // Last tab: open a blank chat. Clear the active id first so renderSessionTabs →
+  // ensureLocalTab cannot resurrect the tab we just closed before newChat lands.
+  state.session = {
+    ...state.session,
+    id: 'starting',
+    title: 'New chat',
+    updatedAt: new Date().toISOString(),
+  };
   startNewLocalTab();
   renderSessionTabs();
 }
@@ -3038,7 +3081,35 @@ function handleHostMessage(msg: ExtensionToWebviewMessage): void {
       if (msg.sessionId && msg.sessionId !== state.session.id) {
         break;
       }
+      state.needsSessionResync = false;
       showSessionHistory(msg.messages);
+      break;
+
+    case 'sessionSwitchFailed':
+      if (msg.sessionId && msg.sessionId !== state.session.id) {
+        break;
+      }
+      state.needsSessionResync = true;
+      resetComposerBusyState();
+      clearFeed(true);
+      if (msg.message) {
+        const feed = ensureFeedClearEmpty();
+        appendDismissibleBanner(feed, 'notice-banner', msg.message);
+      }
+      renderSessionTabs();
+      break;
+
+    case 'promptRejected':
+      // Host bailed before turnStart (Cosmos bind/model/auth) — never leave streaming stuck.
+      state.escalationHold = false;
+      setStreaming(false);
+      renderQueue();
+      setComposerEnabled(state.auth.phase === 'ok');
+      if (msg.message) {
+        const feed = ensureFeedClearEmpty();
+        appendDismissibleBanner(feed, 'error-banner', msg.message);
+        scrollFeed();
+      }
       break;
 
     case 'cosmosUpdated':
@@ -4911,7 +4982,7 @@ function renderSurfaceChrome(): void {
   renderSessionChangeBar();
 }
 
-function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
+function requestSurfaceChange(surface: 'local' | 'cosmos', sessionId?: string): void {
   if (surface === state.surface || state.surfaceTransitioning) {
     return;
   }
@@ -4919,9 +4990,11 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
   app.classList.add('surface-changing');
   state.surface = surface;
   state.controlsOpen = false;
-  // Don't carry the previous surface's transcript into the other pane.
+  state.needsSessionResync = true;
+  // Don't carry the previous surface's transcript or busy flags into the other pane.
   clearFeed(true);
   state.agentChanges = [];
+  resetComposerBusyState();
   renderSessionChangeBar();
   renderSurfaceChrome();
   renderChips();
@@ -4929,7 +5002,11 @@ function requestSurfaceChange(surface: 'local' | 'cosmos'): void {
   if (app.dataset.surface === 'control') {
     renderControl();
   }
-  post({ type: 'setSurface', surface });
+  post({
+    type: 'setSurface',
+    surface,
+    ...(sessionId?.trim() ? { sessionId: sessionId.trim() } : {}),
+  });
   renderFeedGate();
   window.setTimeout(() => {
     state.surfaceTransitioning = false;
